@@ -1,0 +1,26 @@
+# Go binaries and test outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+/bin/
+/dist/
+/coselimbo
+
+# Node dependencies
+node_modules/
+harnesses/node/node_modules/
+npm-debug.log*
+
+# Generated differential run artifacts
+/results/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

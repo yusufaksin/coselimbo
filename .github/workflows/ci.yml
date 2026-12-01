@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go Vet, Unit Tests & Live Oracle Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: harnesses/node/package-lock.json
+
+      - name: Install Node.js harness dependencies
+        working-directory: harnesses/node
+        run: npm ci --no-audit --no-fund
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -count=1 ./...
+
+      - name: Smoke test live 12-library differential oracle
+        run: |
+          go run ./cmd/coselimbo run
+          test -s results/matrix.json
+          test -s results/report.md
+          test -s results/scorecard.html
+          test -s docs/index.html

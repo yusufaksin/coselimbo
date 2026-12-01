@@ -1,0 +1,14 @@
+{
+  "name": "coselimbo-node-harnesses",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node.js CBOR and COSE differential testing harnesses for CoseLimbo",
+  "dependencies": {
+    "@simplewebauthn/server": "^14.1.0",
+    "cbor": "^9.0.2",
+    "cbor-x": "^1.6.0",
+    "cbor2": "^2.4.2",
+    "cborg": "^7.0.0",
+    "cose-js": "^0.9.0"
+  }
+}
