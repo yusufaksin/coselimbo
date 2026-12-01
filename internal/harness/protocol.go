@@ -22,11 +22,12 @@ const (
 
 // Request is a single test item sent to a language harness over JSON.
 type Request struct {
-	ID            string              `json:"id"`
-	Kind          string              `json:"kind"` // "cbor" | "cose_sign1" | "webauthn_attestation"
-	InputHex      string              `json:"input_hex"`
-	KeyJWK        *cose.KeyJWK        `json:"key_jwk,omitempty"`
-	WebAuthnInput *cose.WebAuthnInput `json:"webauthn_input,omitempty"`
+	ID                     string                       `json:"id"`
+	Kind                   string                       `json:"kind"` // "cbor" | "cose_sign1" | "webauthn_attestation" | "webauthn_assertion"
+	InputHex               string                       `json:"input_hex"`
+	KeyJWK                 *cose.KeyJWK                 `json:"key_jwk,omitempty"`
+	WebAuthnInput          *cose.WebAuthnInput          `json:"webauthn_input,omitempty"`
+	WebAuthnAssertionInput *cose.WebAuthnAssertionInput `json:"webauthn_assertion_input,omitempty"`
 }
 
 // Response is a single harness verdict returned over JSON.

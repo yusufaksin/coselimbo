@@ -1,15 +1,19 @@
 package mutate
 
 import (
+	"crypto/ecdh"
 	"crypto/ecdsa"
-	cryptorand "crypto/rand"
+	"crypto/elliptic"
 	"crypto/sha256"
-	"encoding/asn1"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"math/big"
 	"math/rand"
+	"sync"
+	"time"
 
 	"github.com/DelaxSS/coselimbo/internal/cbor"
 	"github.com/DelaxSS/coselimbo/internal/cose"
@@ -20,19 +24,127 @@ type waECDSASig struct {
 	R, S *big.Int
 }
 
+type waAttCertCache struct {
+	once        sync.Once
+	attKey      *ecdsa.PrivateKey
+	validCert   []byte
+	badCert     []byte
+	corruptCert []byte
+	err         error
+}
+
+var cachedAttCerts waAttCertCache
+
+func getAttCerts() (*waAttCertCache, error) {
+	cachedAttCerts.once.Do(func() {
+		derive := func(label string) (*ecdsa.PrivateKey, error) {
+			seed := sha256.Sum256([]byte(label))
+			p, err := ecdh.P256().NewPrivateKey(seed[:])
+			if err != nil {
+				return nil, err
+			}
+			u := p.PublicKey().Bytes()
+			return &ecdsa.PrivateKey{
+				PublicKey: ecdsa.PublicKey{
+					Curve: elliptic.P256(),
+					X:     new(big.Int).SetBytes(u[1:33]),
+					Y:     new(big.Int).SetBytes(u[33:65]),
+				},
+				D: new(big.Int).SetBytes(seed[:]),
+			}, nil
+		}
+
+		caKey, err := derive("coselimbo-fuzz-att-ca-v1")
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+		attKey, err := derive("coselimbo-fuzz-att-leaf-v1")
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+		cachedAttCerts.attKey = attKey
+
+		nb := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		na := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(9001),
+			Subject:               pkix.Name{CommonName: "CoseLimbo Fuzz CA", Organization: []string{"CoseLimbo"}},
+			NotBefore:             nb,
+			NotAfter:              na,
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		caSigner := cose.DeterministicECDSASigner{Priv: caKey}
+		caDER, err := x509.CreateCertificate(cose.NewDeterministicReader("coselimbo-fuzz-ca"), caTmpl, caTmpl, &caKey.PublicKey, caSigner)
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+		caCert, err := x509.ParseCertificate(caDER)
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+
+		validLeaf := &x509.Certificate{
+			SerialNumber: big.NewInt(9002),
+			Subject: pkix.Name{
+				Country:            []string{"US"},
+				Organization:       []string{"CoseLimbo"},
+				OrganizationalUnit: []string{"Authenticator Attestation"},
+				CommonName:         "CoseLimbo Fuzz Auth",
+			},
+			NotBefore:             nb,
+			NotAfter:              na,
+			KeyUsage:              x509.KeyUsageDigitalSignature,
+			BasicConstraintsValid: true,
+			IsCA:                  false,
+		}
+		cachedAttCerts.validCert, err = x509.CreateCertificate(cose.NewDeterministicReader("coselimbo-fuzz-leaf"), validLeaf, caCert, &attKey.PublicKey, caSigner)
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+
+		badLeaf := &x509.Certificate{
+			SerialNumber:          big.NewInt(9003),
+			Subject:               pkix.Name{CommonName: "Invalid CA Cert"},
+			NotBefore:             nb,
+			NotAfter:              na,
+			KeyUsage:              x509.KeyUsageDigitalSignature,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		cachedAttCerts.badCert, err = x509.CreateCertificate(cose.NewDeterministicReader("coselimbo-fuzz-bad-leaf"), badLeaf, caCert, &attKey.PublicKey, caSigner)
+		if err != nil {
+			cachedAttCerts.err = err
+			return
+		}
+		cachedAttCerts.corruptCert = append([]byte(nil), cachedAttCerts.validCert[:len(cachedAttCerts.validCert)/3]...)
+	})
+	return &cachedAttCerts, cachedAttCerts.err
+}
+
 type webauthnMutSpec struct {
 	useEdDSA          bool
-	fmtName           string // "none" | "packed"
-	dupFmt            string // if non-empty, appends second "fmt" key
+	fmtName           string // "none" | "packed" | "packed-x5c" | "fido-u2f" | "tpm"
+	dupFmt            string
 	dupAuthData       bool
 	dupAttStmt        bool
-	attStmtNonEmpty   bool // for fmt="none"
+	attStmtNonEmpty   bool
 	packedAlgMismatch bool
 	packedHighS       bool
+	x5cMode           string // "" | "valid" | "corrupt" | "empty" | "missing" | "bad-cert"
+	nonZeroAAGUID     bool
+	tpmCertInfo       []byte
+	tpmPubArea        []byte
 	indefAttMap       bool
 	indefAuthBstr     bool
 	unsortedAttMap    bool
-	attTagNum         uint64 // if >0, wraps attestationObject in CBOR tag
+	attTagNum         uint64
 	attTrailing       []byte
 
 	// COSE_Key knobs
@@ -44,17 +156,17 @@ type webauthnMutSpec struct {
 	coseKeyCoordLenMode  string // "" | "short31" | "long33"
 
 	// authData knobs
-	flags          byte
-	requireUV      bool
-	corruptRPID    bool
-	authTrailing   []byte
+	flags        byte
+	requireUV    bool
+	corruptRPID  bool
+	authTrailing []byte
 
 	// clientDataJSON knobs
-	origin          string
-	dupOrigin       bool
-	dupChallenge    bool
-	extraCDField    bool
-	cdTrailing      []byte
+	origin       string
+	dupOrigin    bool
+	dupChallenge bool
+	extraCDField bool
+	cdTrailing   []byte
 }
 
 func (s *webauthnMutSpec) clone() *webauthnMutSpec {
@@ -62,6 +174,8 @@ func (s *webauthnMutSpec) clone() *webauthnMutSpec {
 	cp.attTrailing = append([]byte(nil), s.attTrailing...)
 	cp.authTrailing = append([]byte(nil), s.authTrailing...)
 	cp.cdTrailing = append([]byte(nil), s.cdTrailing...)
+	cp.tpmCertInfo = append([]byte(nil), s.tpmCertInfo...)
+	cp.tpmPubArea = append([]byte(nil), s.tpmPubArea...)
 	return &cp
 }
 
@@ -77,9 +191,22 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 	credID := credHash[:16]
 	credIDB64 := base64.RawURLEncoding.EncodeToString(credID)
 
-	// Build COSE_Key
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	keys.ES256Priv.X.FillBytes(xBytes)
+	keys.ES256Priv.Y.FillBytes(yBytes)
+	if s.coseKeyOffCurve {
+		yBytes[31] ^= 0x01
+	}
+	switch s.coseKeyCoordLenMode {
+	case "short31":
+		xBytes = xBytes[1:]
+	case "long33":
+		xBytes = append([]byte{0x00}, xBytes...)
+	}
+
 	var coseKey cbor.Raw
-	if s.useEdDSA || s.coseKeyAlgKtySwap {
+	if (s.useEdDSA || s.coseKeyAlgKtySwap) && s.fmtName != "fido-u2f" {
 		algVal := cose.AlgEdDSA
 		if s.coseKeyAlgKtySwap {
 			algVal = cose.AlgES256
@@ -98,20 +225,6 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 		}
 		coseKey = cbor.RawMap(entries...)
 	} else {
-		xBytes := make([]byte, 32)
-		yBytes := make([]byte, 32)
-		keys.ES256Priv.X.FillBytes(xBytes)
-		keys.ES256Priv.Y.FillBytes(yBytes)
-		if s.coseKeyOffCurve {
-			yBytes[31] ^= 0x01
-		}
-		switch s.coseKeyCoordLenMode {
-		case "short31":
-			xBytes = xBytes[1:]
-		case "long33":
-			xBytes = append([]byte{0x00}, xBytes...)
-		}
-
 		entries := []cbor.MapEntry{
 			{Key: cbor.IntWithWidth(1, s.coseKeyNonCanonWidth), Val: cbor.IntWithWidth(2, s.coseKeyNonCanonWidth)},
 			{Key: cbor.IntWithWidth(3, s.coseKeyNonCanonWidth), Val: cbor.IntWithWidth(cose.AlgES256, s.coseKeyNonCanonWidth)},
@@ -131,12 +244,14 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 		coseKey = cbor.RawMap(entries...)
 	}
 
-	// Build authData
 	var aaguid [16]byte
+	if s.nonZeroAAGUID {
+		aaguid = [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	}
 	authData := make([]byte, 0, 32+1+4+16+2+len(credID)+len(coseKey)+len(s.authTrailing))
 	authData = append(authData, rpIdHash[:]...)
 	authData = append(authData, s.flags)
-	authData = append(authData, 0, 0, 0, 0) // signCount = 0
+	authData = append(authData, 0, 0, 0, 0)
 	authData = append(authData, aaguid[:]...)
 	var idLen [2]byte
 	binary.BigEndian.PutUint16(idLen[:], uint16(len(credID)))
@@ -145,7 +260,6 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 	authData = append(authData, coseKey...)
 	authData = append(authData, s.authTrailing...)
 
-	// Build clientDataJSON
 	origin := s.origin
 	if origin == "" {
 		origin = webauthn.DefaultOrigin
@@ -167,27 +281,99 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 		cdJSON = append(cdJSON, s.cdTrailing...)
 	}
 
-	// Build attStmt
-	fmtName := s.fmtName
-	if fmtName == "" {
-		fmtName = "none"
+	wireFmt := s.fmtName
+	if wireFmt == "" {
+		wireFmt = "none"
 	}
+
 	var attStmt cbor.Raw
-	if fmtName == "packed" && !s.useEdDSA {
-		sig, err := signFuzzPackedES256DER(keys.ES256Priv, authData, cdJSON, s.packedHighS)
+	switch s.fmtName {
+	case "packed":
+		if s.useEdDSA {
+			wireFmt = "none"
+			attStmt = cbor.RawMap()
+		} else {
+			sig, err := signFuzzPackedES256DER(keys.ES256Priv, authData, cdJSON, s.packedHighS)
+			if err != nil {
+				return nil, nil, err
+			}
+			algField := cose.AlgES256
+			if s.packedAlgMismatch {
+				algField = -35
+			}
+			attStmt = cbor.CanonicalMap(
+				cbor.MapEntry{Key: cbor.Text("alg"), Val: cbor.Int(algField)},
+				cbor.MapEntry{Key: cbor.Text("sig"), Val: cbor.Bytes(sig)},
+			)
+		}
+	case "packed-x5c":
+		wireFmt = "packed"
+		certs, err := getAttCerts()
 		if err != nil {
 			return nil, nil, err
 		}
-		algField := cose.AlgES256
-		if s.packedAlgMismatch {
-			algField = -35
+		sig, err := signFuzzPackedES256DER(certs.attKey, authData, cdJSON, s.packedHighS)
+		if err != nil {
+			return nil, nil, err
 		}
-		attStmt = cbor.CanonicalMap(
-			cbor.MapEntry{Key: cbor.Text("alg"), Val: cbor.Int(algField)},
-			cbor.MapEntry{Key: cbor.Text("sig"), Val: cbor.Bytes(sig)},
-		)
-	} else {
-		fmtName = "none"
+		entries := []cbor.MapEntry{
+			{Key: cbor.Text("alg"), Val: cbor.Int(cose.AlgES256)},
+			{Key: cbor.Text("sig"), Val: cbor.Bytes(sig)},
+		}
+		if x5cVal := buildX5CField(certs, s.x5cMode); x5cVal != nil {
+			entries = append(entries, cbor.MapEntry{Key: cbor.Text("x5c"), Val: x5cVal})
+		}
+		attStmt = cbor.CanonicalMap(entries...)
+	case "fido-u2f":
+		wireFmt = "fido-u2f"
+		certs, err := getAttCerts()
+		if err != nil {
+			return nil, nil, err
+		}
+		uncomp := append([]byte{0x04}, xBytes...)
+		uncomp = append(uncomp, yBytes...)
+		cdHash := sha256.Sum256(cdJSON)
+		vData := make([]byte, 0, 1+32+32+len(credID)+len(uncomp))
+		vData = append(vData, 0x00)
+		vData = append(vData, rpIdHash[:]...)
+		vData = append(vData, cdHash[:]...)
+		vData = append(vData, credID...)
+		vData = append(vData, uncomp...)
+		digest := sha256.Sum256(vData)
+		sig, err := cose.SignP256DERDeterministic(certs.attKey, digest[:], false)
+		if err != nil {
+			return nil, nil, err
+		}
+		entries := []cbor.MapEntry{
+			{Key: cbor.Text("sig"), Val: cbor.Bytes(sig)},
+		}
+		if x5cVal := buildX5CField(certs, s.x5cMode); x5cVal != nil {
+			entries = append(entries, cbor.MapEntry{Key: cbor.Text("x5c"), Val: x5cVal})
+		}
+		attStmt = cbor.CanonicalMap(entries...)
+	case "tpm":
+		wireFmt = "tpm"
+		certs, err := getAttCerts()
+		if err != nil {
+			return nil, nil, err
+		}
+		sig, err := signFuzzPackedES256DER(certs.attKey, authData, cdJSON, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		entries := []cbor.MapEntry{
+			{Key: cbor.Text("ver"), Val: cbor.Text("2.0")},
+			{Key: cbor.Text("alg"), Val: cbor.Int(cose.AlgES256)},
+			{Key: cbor.Text("sig"), Val: cbor.Bytes(sig)},
+			{Key: cbor.Text("certInfo"), Val: cbor.Bytes(s.tpmCertInfo)},
+			{Key: cbor.Text("pubArea"), Val: cbor.Bytes(s.tpmPubArea)},
+		}
+		if x5cVal := buildX5CField(certs, s.x5cMode); x5cVal != nil {
+			entries = append(entries, cbor.MapEntry{Key: cbor.Text("x5c"), Val: x5cVal})
+		}
+		attStmt = cbor.CanonicalMap(entries...)
+	default:
+		wireFmt = "none"
 		if s.attStmtNonEmpty {
 			attStmt = cbor.CanonicalMap(
 				cbor.MapEntry{Key: cbor.Text("sig"), Val: cbor.Bytes([]byte{0xde, 0xad})},
@@ -197,7 +383,6 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 		}
 	}
 
-	// Build attestationObject
 	var authVal cbor.Raw
 	if s.indefAuthBstr {
 		mid := len(authData) / 2
@@ -211,11 +396,11 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 		attEntries = []cbor.MapEntry{
 			{Key: cbor.Text("authData"), Val: authVal},
 			{Key: cbor.Text("attStmt"), Val: attStmt},
-			{Key: cbor.Text("fmt"), Val: cbor.Text(fmtName)},
+			{Key: cbor.Text("fmt"), Val: cbor.Text(wireFmt)},
 		}
 	} else {
 		attEntries = []cbor.MapEntry{
-			{Key: cbor.Text("fmt"), Val: cbor.Text(fmtName)},
+			{Key: cbor.Text("fmt"), Val: cbor.Text(wireFmt)},
 			{Key: cbor.Text("attStmt"), Val: attStmt},
 			{Key: cbor.Text("authData"), Val: authVal},
 		}
@@ -261,50 +446,89 @@ func (s *webauthnMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.WebAuthnInpu
 	return []byte(attObj), waIn, nil
 }
 
+func buildX5CField(certs *waAttCertCache, mode string) cbor.Raw {
+	switch mode {
+	case "missing":
+		return nil
+	case "empty":
+		return cbor.Array()
+	case "corrupt":
+		return cbor.Array(cbor.Bytes(certs.corruptCert))
+	case "bad-cert":
+		return cbor.Array(cbor.Bytes(certs.badCert))
+	default: // "valid" or ""
+		return cbor.Array(cbor.Bytes(certs.validCert))
+	}
+}
+
 func signFuzzPackedES256DER(priv *ecdsa.PrivateKey, authData, cdJSON []byte, highS bool) ([]byte, error) {
 	cdHash := sha256.Sum256(cdJSON)
 	signed := make([]byte, len(authData)+len(cdHash))
 	copy(signed, authData)
 	copy(signed[len(authData):], cdHash[:])
 	digest := sha256.Sum256(signed)
+	return cose.SignP256DERDeterministic(priv, digest[:], highS)
+}
 
-	r, s, err := ecdsa.Sign(cryptorand.Reader, priv, digest[:])
-	if err != nil {
-		return nil, err
+func randomMalformTPMBlob(rng *rand.Rand, isCertInfo bool) []byte {
+	templates := [][]byte{
+		{},
+		{0xff, 0x54, 0x43, 0x47},
+		{0xff, 0x54, 0x43, 0x47, 0x80, 0x17, 0xff, 0xff, 0x01},
+		{0xff, 0x54, 0x43, 0x47, 0x80, 0x17, 0x00, 0x02, 0xaa, 0xbb, 0xff, 0xff, 0x01},
+		{0x00, 0x23, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00},
+		{0x00, 0x01, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0b, 0x00, 0x03, 0x00, 0x10, 0xff, 0xff},
 	}
-	n := priv.Curve.Params().N
-	halfN := new(big.Int).Rsh(n, 1)
-	isHigh := s.Cmp(halfN) > 0
-	if highS && !isHigh {
-		s = new(big.Int).Sub(n, s)
-	} else if !highS && isHigh {
-		s = new(big.Int).Sub(n, s)
+	if !isCertInfo {
+		base := append([]byte(nil), templates[4+rng.Intn(2)]...)
+		if rng.Intn(2) == 0 && len(base) > 3 {
+			base = base[:rng.Intn(len(base))]
+		}
+		return base
 	}
-	return asn1.Marshal(waECDSASig{R: r, S: s})
+	base := append([]byte(nil), templates[rng.Intn(4)]...)
+	if rng.Intn(3) == 0 {
+		// Append random high-bit length bytes to stress binary readers.
+		base = append(base, 0x80, 0x00, 0xff, 0xff, byte(rng.Intn(256)))
+	}
+	return base
 }
 
 func generateWebAuthnCandidate(rng *rand.Rand, seed int64, iter int, keys *cose.TestKeys) (Candidate, error) {
 	spec := &webauthnMutSpec{
-		useEdDSA: rng.Intn(4) == 0,
-		fmtName:  "none",
-		flags:    webauthn.FlagUP | webauthn.FlagUV | webauthn.FlagAT,
-		origin:   webauthn.DefaultOrigin,
+		flags:  webauthn.FlagUP | webauthn.FlagUV | webauthn.FlagAT,
+		origin: webauthn.DefaultOrigin,
 	}
-	if !spec.useEdDSA && rng.Intn(4) == 0 {
+
+	// Select attestation format across none, packed, packed-x5c, fido-u2f, tpm.
+	switch rng.Intn(10) {
+	case 0, 1:
+		spec.fmtName = "fido-u2f"
+		spec.x5cMode = "valid"
+	case 2, 3:
+		spec.fmtName = "packed-x5c"
+		spec.x5cMode = "valid"
+	case 4, 5:
+		spec.fmtName = "tpm"
+		spec.x5cMode = "valid"
+		spec.tpmCertInfo = randomMalformTPMBlob(rng, true)
+		spec.tpmPubArea = randomMalformTPMBlob(rng, false)
+	case 6:
 		spec.fmtName = "packed"
+	default:
+		spec.fmtName = "none"
+		spec.useEdDSA = rng.Intn(3) == 0
 	}
 
 	numMuts := 1 + rng.Intn(3)
 	var muts []string
-	if spec.fmtName == "packed" {
-		muts = append(muts, "fmt=packed")
-	}
+	muts = append(muts, "fmt="+spec.fmtName)
 	if spec.useEdDSA {
 		muts = append(muts, "alg=Ed25519")
 	}
 
 	for m := 0; m < numMuts; m++ {
-		op := rng.Intn(18)
+		op := rng.Intn(20)
 		switch op {
 		case 0:
 			w := randomWidth(rng)
@@ -360,10 +584,10 @@ func generateWebAuthnCandidate(rng *rand.Rand, seed int64, iter int, keys *cose.
 		case 13:
 			switch rng.Intn(3) {
 			case 0:
-				spec.flags = webauthn.FlagUV | webauthn.FlagAT // UP=0
+				spec.flags = webauthn.FlagUV | webauthn.FlagAT
 				muts = append(muts, "authdata-up0")
 			case 1:
-				spec.flags = webauthn.FlagUP | webauthn.FlagAT // UV=0
+				spec.flags = webauthn.FlagUP | webauthn.FlagAT
 				spec.requireUV = true
 				muts = append(muts, "authdata-uv0-req")
 			case 2:
@@ -371,7 +595,7 @@ func generateWebAuthnCandidate(rng *rand.Rand, seed int64, iter int, keys *cose.
 				muts = append(muts, "authdata-trailing-2b")
 			}
 		case 14:
-			if spec.fmtName == "packed" {
+			if spec.fmtName == "packed" || spec.fmtName == "packed-x5c" {
 				if rng.Intn(2) == 0 {
 					spec.packedAlgMismatch = true
 					muts = append(muts, "packed-alg-mismatch")
@@ -379,9 +603,12 @@ func generateWebAuthnCandidate(rng *rand.Rand, seed int64, iter int, keys *cose.
 					spec.packedHighS = true
 					muts = append(muts, "packed-high-s")
 				}
-			} else {
+			} else if spec.fmtName == "none" {
 				spec.attStmtNonEmpty = true
 				muts = append(muts, "none-nonempty-attstmt")
+			} else {
+				spec.nonZeroAAGUID = true
+				muts = append(muts, "nonzero-aaguid")
 			}
 		case 15:
 			origins := []string{
@@ -409,6 +636,14 @@ func generateWebAuthnCandidate(rng *rand.Rand, seed int64, iter int, keys *cose.
 				spec.cdTrailing = []byte("   ")
 				muts = append(muts, "cd-trailing-ws")
 			}
+		case 18:
+			modes := []string{"corrupt", "empty", "missing", "bad-cert"}
+			xm := modes[rng.Intn(len(modes))]
+			spec.x5cMode = xm
+			muts = append(muts, "x5c="+xm)
+		case 19:
+			spec.nonZeroAAGUID = true
+			muts = append(muts, "nonzero-aaguid")
 		}
 	}
 
@@ -541,7 +776,7 @@ func proposeWebAuthnShrinks(s *webauthnMutSpec) []*webauthnMutSpec {
 		c.coseKeyAlgKtySwap = false
 		out = append(out, c)
 	}
-	if s.fmtName == "packed" {
+	if s.fmtName != "none" {
 		c := s.clone()
 		c.fmtName = "none"
 		c.packedAlgMismatch = false

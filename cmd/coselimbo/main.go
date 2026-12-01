@@ -142,9 +142,9 @@ func runCLI(args []string) error {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
-	fmt.Fprintln(os.Stderr, "  coselimbo run [-out results] [-root .]                 Run differential oracle and generate scorecard")
-	fmt.Fprintln(os.Stderr, "  coselimbo fuzz [--seed 42] [--iters 250] [-out results] Run grammar-guided fuzzer + delta-minimizer")
-	fmt.Fprintln(os.Stderr, "  coselimbo list                                         List all corpus test vectors")
+	fmt.Fprintln(os.Stderr, "  coselimbo run [-out results] [-pages docs/index.html] [-root .]  Run differential oracle and generate scorecard")
+	fmt.Fprintln(os.Stderr, "  coselimbo fuzz [--seed 42] [--iters 250] [-out results]          Run grammar-guided fuzzer + delta-minimizer")
+	fmt.Fprintln(os.Stderr, "  coselimbo list                                                   List all corpus test vectors")
 }
 
 func loadFullCorpus() ([]cose.TestCase, error) {
@@ -156,7 +156,12 @@ func loadFullCorpus() ([]cose.TestCase, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(coseCases, waCases...), nil
+	waAssertCases, err := webauthn.GenerateAssertionCorpus()
+	if err != nil {
+		return nil, err
+	}
+	out := append(coseCases, waCases...)
+	return append(out, waAssertCases...), nil
 }
 
 func resolveRoot(explicit string) (string, error) {

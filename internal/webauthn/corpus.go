@@ -5,13 +5,10 @@ package webauthn
 
 import (
 	"crypto/ecdsa"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
-	"math/big"
 
 	"github.com/DelaxSS/coselimbo/internal/cbor"
 	"github.com/DelaxSS/coselimbo/internal/cose"
@@ -27,34 +24,15 @@ const (
 	FlagED byte = 0x80 // Extension Data included
 )
 
-type asn1ECDSASig struct {
-	R, S *big.Int
-}
-
-// signPackedES256DER computes a WebAuthn §8.2 packed attestation signature
-// (ASN.1 DER over SHA-256(authData || clientDataHash)) with controllable low-S/high-S.
+// signPackedES256DER computes a deterministic WebAuthn §8.2 packed attestation
+// signature (ASN.1 DER over SHA-256(authData || clientDataHash)).
 func signPackedES256DER(priv *ecdsa.PrivateKey, authData, clientDataJSON []byte, highS bool) ([]byte, error) {
 	cdHash := sha256.Sum256(clientDataJSON)
 	signed := make([]byte, len(authData)+len(cdHash))
 	copy(signed, authData)
 	copy(signed[len(authData):], cdHash[:])
 	digest := sha256.Sum256(signed)
-
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
-	if err != nil {
-		return nil, fmt.Errorf("packed ecdsa sign: %w", err)
-	}
-
-	n := priv.Curve.Params().N
-	halfN := new(big.Int).Rsh(n, 1)
-	isHigh := s.Cmp(halfN) > 0
-	if highS && !isHigh {
-		s = new(big.Int).Sub(n, s)
-	} else if !highS && isHigh {
-		s = new(big.Int).Sub(n, s)
-	}
-
-	return asn1.Marshal(asn1ECDSASig{R: r, S: s})
+	return cose.SignP256DERDeterministic(priv, digest[:], highS)
 }
 
 func buildAuthData(rpIdHash [32]byte, flags byte, signCount uint32, aaguid [16]byte, credID []byte, coseKeyBytes []byte, trailing []byte) []byte {
@@ -108,7 +86,7 @@ func buildAttestationObject(fmtName string, attStmt cbor.Raw, authData []byte) c
 	)
 }
 
-// GenerateCorpus builds the 28-case WebAuthn Level 2/3 pathological attestation corpus.
+// GenerateCorpus builds the 42-case WebAuthn Level 2/3 pathological attestation corpus.
 func GenerateCorpus() ([]cose.TestCase, error) {
 	keys, err := cose.DefaultTestKeys()
 	if err != nil {
@@ -460,8 +438,8 @@ func GenerateCorpus() ([]cose.TestCase, error) {
 	))
 	add("webauthn-clientdata-dup-origin", "webauthn-clientdata",
 		"Duplicate 'origin' JSON key in clientDataJSON (evil then valid)",
-		"WebAuthn §5.8.1, RFC 8259 §4", "REJECT",
-		"clientDataJSON repeats 'origin' (attacker origin first, valid RP origin second) to probe last-key-wins JSON parsers.",
+		"WebAuthn §5.8.1, RFC 8259 §4", "SPEC_AMBIGUOUS",
+		"clientDataJSON repeats 'origin' (attacker origin first, valid RP origin second); RFC 8259 §4 recommends unique names (SHOULD) but leaves duplicate-key handling parser-defined.",
 		cdDupOrigin, attNoneES, false)
 
 	// 24. Duplicate "challenge" JSON key in clientDataJSON
@@ -471,8 +449,8 @@ func GenerateCorpus() ([]cose.TestCase, error) {
 	))
 	add("webauthn-clientdata-dup-challenge", "webauthn-clientdata",
 		"Duplicate 'challenge' JSON key in clientDataJSON (bogus then valid)",
-		"WebAuthn §5.8.1, RFC 8259 §4", "REJECT",
-		"clientDataJSON repeats 'challenge' (bogus value first, expected challenge second).",
+		"WebAuthn §5.8.1, RFC 8259 §4", "SPEC_AMBIGUOUS",
+		"clientDataJSON repeats 'challenge' (bogus value first, expected challenge second); RFC 8259 §4 SHOULD unique names.",
 		cdDupChallenge, attNoneES, false)
 
 	// 25. Trailing garbage after clientDataJSON
@@ -506,6 +484,13 @@ func GenerateCorpus() ([]cose.TestCase, error) {
 		"WebAuthn §7.1 step 9, RFC 6454", "REJECT",
 		"RFC 6454 serialized origins NEVER carry a trailing path slash; tests URL-normalization vs strict origin match.",
 		cdSlash, attNoneES, false)
+
+	// Groups G, H, I: Complex attestation formats (fido-u2f, packed-x5c, malformed tpm)
+	complexCases, err := generateComplexAttestationCases(keys, rpIdHash, challengeB64, credID, credIDB64, baseCD, baseAuthES, xBytes, yBytes)
+	if err != nil {
+		return nil, fmt.Errorf("complex attestation cases: %w", err)
+	}
+	cases = append(cases, complexCases...)
 
 	if len(cases) < 20 {
 		return nil, fmt.Errorf("expected at least 20 webauthn cases, got %d", len(cases))

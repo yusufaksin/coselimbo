@@ -14,9 +14,31 @@ import (
 	"github.com/DelaxSS/coselimbo/internal/oracle"
 )
 
-// DivergenceSignature builds a canonical deduplication key for a divergence
-// so fuzzing groups findings by exact behavioral split across adapters.
+// HasCrash returns true and the sorted crashing adapter names when any adapter
+// returned StatusError (unhandled Go panic, JS TypeError/RangeError/OOB, etc.).
+func HasCrash(results map[string]harness.Response) (bool, []string) {
+	var crashed []string
+	for n, r := range results {
+		if r.Status == harness.StatusError {
+			crashed = append(crashed, n)
+		}
+	}
+	sort.Strings(crashed)
+	return len(crashed) > 0, crashed
+}
+
+// DivergenceSignature builds a canonical deduplication key for a divergence or
+// crash/DoS finding so fuzzing groups findings by exact behavioral split.
 func DivergenceSignature(kind string, results map[string]harness.Response) string {
+	if crashed, crashAdapters := HasCrash(results); crashed {
+		parts := make([]string, 0, len(crashAdapters))
+		for _, n := range crashAdapters {
+			msg := truncateRunes(results[n].Error, 48)
+			parts = append(parts, fmt.Sprintf("%s=CRASH(%s)", n, msg))
+		}
+		return fmt.Sprintf("CRASH|%s|%s", kind, strings.Join(parts, ";"))
+	}
+
 	verdict, divKinds, _ := oracle.EvaluateResults(results)
 	if verdict != oracle.VerdictDivergence {
 		return ""
@@ -45,14 +67,26 @@ func DivergenceSignature(kind string, results map[string]harness.Response) strin
 }
 
 type evalItem struct {
-	Kind          string
-	Input         []byte
-	KeyJWK        *cose.KeyJWK
-	WebAuthnInput *cose.WebAuthnInput
+	Kind                   string
+	Input                  []byte
+	KeyJWK                 *cose.KeyJWK
+	WebAuthnInput          *cose.WebAuthnInput
+	WebAuthnAssertionInput *cose.WebAuthnAssertionInput
 }
 
-// evalItemsParallel evaluates mixed CBOR/COSE items across all matching adapters
-// in a single batched invocation per adapter, running adapters concurrently.
+const maxBatchChunk = 300
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// evalItemsParallel evaluates mixed CBOR/COSE/WebAuthn items across all matching
+// adapters in bounded chunks (max 300 requests per batch), running adapters
+// concurrently and recording missing responses as StatusError.
 func evalItemsParallel(ctx context.Context, items []evalItem, adapters []harness.Adapter) ([]map[string]harness.Response, error) {
 	out := make([]map[string]harness.Response, len(items))
 	for i := range out {
@@ -63,9 +97,10 @@ func evalItemsParallel(ctx context.Context, items []evalItem, adapters []harness
 	}
 
 	type adapterResult struct {
-		name string
-		byID map[string]harness.Response
-		err  error
+		name  string
+		kind  string
+		byID  map[string]harness.Response
+		err   error
 	}
 
 	resCh := make(chan adapterResult, len(adapters))
@@ -78,11 +113,12 @@ func evalItemsParallel(ctx context.Context, items []evalItem, adapters []harness
 				continue
 			}
 			reqs = append(reqs, harness.Request{
-				ID:            fmt.Sprintf("p%d", i),
-				Kind:          it.Kind,
-				InputHex:      hex.EncodeToString(it.Input),
-				KeyJWK:        it.KeyJWK,
-				WebAuthnInput: it.WebAuthnInput,
+				ID:                     fmt.Sprintf("p%d", i),
+				Kind:                   it.Kind,
+				InputHex:               hex.EncodeToString(it.Input),
+				KeyJWK:                 it.KeyJWK,
+				WebAuthnInput:          it.WebAuthnInput,
+				WebAuthnAssertionInput: it.WebAuthnAssertionInput,
 			})
 		}
 		if len(reqs) == 0 {
@@ -92,16 +128,22 @@ func evalItemsParallel(ctx context.Context, items []evalItem, adapters []harness
 		wg.Add(1)
 		go func(adapter harness.Adapter, batch []harness.Request) {
 			defer wg.Done()
-			resps, err := adapter.RunBatch(ctx, batch)
-			if err != nil {
-				resCh <- adapterResult{name: adapter.Name(), err: fmt.Errorf("adapter %s: %w", adapter.Name(), err)}
-				return
+			byID := make(map[string]harness.Response, len(batch))
+			for start := 0; start < len(batch); start += maxBatchChunk {
+				end := start + maxBatchChunk
+				if end > len(batch) {
+					end = len(batch)
+				}
+				resps, err := adapter.RunBatch(ctx, batch[start:end])
+				if err != nil {
+					resCh <- adapterResult{name: adapter.Name(), kind: adapter.SupportedKind(), err: fmt.Errorf("adapter %s: %w", adapter.Name(), err)}
+					return
+				}
+				for _, r := range resps {
+					byID[r.ID] = r
+				}
 			}
-			byID := make(map[string]harness.Response, len(resps))
-			for _, r := range resps {
-				byID[r.ID] = r
-			}
-			resCh <- adapterResult{name: adapter.Name(), byID: byID}
+			resCh <- adapterResult{name: adapter.Name(), kind: adapter.SupportedKind(), byID: byID}
 		}(ad, reqs)
 	}
 
@@ -112,10 +154,19 @@ func evalItemsParallel(ctx context.Context, items []evalItem, adapters []harness
 		if ar.err != nil {
 			return nil, ar.err
 		}
-		for i := range items {
+		for i, it := range items {
+			if it.Kind != ar.kind {
+				continue
+			}
 			id := fmt.Sprintf("p%d", i)
 			if r, ok := ar.byID[id]; ok {
 				out[i][ar.name] = r
+			} else {
+				out[i][ar.name] = harness.Response{
+					ID:     id,
+					Status: harness.StatusError,
+					Error:  "missing response from harness",
+				}
 			}
 		}
 	}
@@ -140,10 +191,11 @@ type MinimizeTask struct {
 
 // MinimizeResult holds the minimized PoC and its live verified adapter verdicts.
 type MinimizeResult struct {
-	Input    []byte
-	WebAuthn *cose.WebAuthnInput
-	Steps    int
-	Results  map[string]harness.Response
+	Input             []byte
+	WebAuthn          *cose.WebAuthnInput
+	WebAuthnAssertion *cose.WebAuthnAssertionInput
+	Steps             int
+	Results           map[string]harness.Response
 }
 
 // Minimize shrinks a single divergent candidate into its smallest preserving PoC.
@@ -168,10 +220,12 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 		targetSig    string
 		best         []byte
 		bestWA       *cose.WebAuthnInput
+		bestWAAssert *cose.WebAuthnAssertionInput
 		steps        int
 		cborSpec     *cborMutSpec
 		coseSpec     *coseMutSpec
 		webauthnSpec *webauthnMutSpec
+		waAssertSpec *webauthnAssertionMutSpec
 		grammarOn    bool
 		ddminOn      bool
 		ddminN       int
@@ -180,13 +234,17 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 	states := make([]*taskState, len(tasks))
 	for i, t := range tasks {
 		st := &taskState{
-			cand:      t.Candidate,
-			targetSig: t.TargetSig,
-			best:      append([]byte(nil), t.Candidate.Input...),
-			bestWA:    t.Candidate.WebAuthn,
-			grammarOn: t.Candidate.cborSpec != nil || (t.Candidate.coseSpec != nil && keys != nil) || (t.Candidate.webauthnSpec != nil && keys != nil),
-			ddminOn:   t.Candidate.Kind == cose.KindCBOR,
-			ddminN:    2,
+			cand:         t.Candidate,
+			targetSig:    t.TargetSig,
+			best:         append([]byte(nil), t.Candidate.Input...),
+			bestWA:       t.Candidate.WebAuthn,
+			bestWAAssert: t.Candidate.WebAuthnAssertion,
+			grammarOn: t.Candidate.cborSpec != nil ||
+				(t.Candidate.coseSpec != nil && keys != nil) ||
+				(t.Candidate.webauthnSpec != nil && keys != nil) ||
+				(t.Candidate.waAssertSpec != nil && keys != nil),
+			ddminOn: t.Candidate.Kind == cose.KindCBOR,
+			ddminN:  2,
 		}
 		if t.Candidate.cborSpec != nil {
 			st.cborSpec = t.Candidate.cborSpec.clone()
@@ -197,19 +255,24 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 		if t.Candidate.webauthnSpec != nil {
 			st.webauthnSpec = t.Candidate.webauthnSpec.clone()
 		}
+		if t.Candidate.waAssertSpec != nil {
+			st.waAssertSpec = t.Candidate.waAssertSpec.clone()
+		}
 		states[i] = st
 	}
 
 	// Phase 1: Lockstep grammar-level shrinking (up to 8 batched rounds).
 	for round := 0; round < 8; round++ {
 		type probeRef struct {
-			taskIdx  int
-			raw      []byte
-			waIn     *cose.WebAuthnInput
-			size     int
-			cborProp *cborMutSpec
-			coseProp *coseMutSpec
-			waProp   *webauthnMutSpec
+			taskIdx      int
+			raw          []byte
+			waIn         *cose.WebAuthnInput
+			waAssertIn   *cose.WebAuthnAssertionInput
+			size         int
+			cborProp     *cborMutSpec
+			coseProp     *coseMutSpec
+			waProp       *webauthnMutSpec
+			waAssertProp *webauthnAssertionMutSpec
 		}
 		var refs []probeRef
 		var items []evalItem
@@ -257,6 +320,24 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 					}
 				}
 			}
+			if st.waAssertSpec != nil && keys != nil {
+				curSize := len(st.best)
+				if st.bestWAAssert != nil {
+					curSize += len(st.bestWAAssert.ClientDataJSONB64) + len(st.bestWAAssert.SignatureB64)
+				}
+				for _, p := range proposeWebAuthnAssertionShrinks(st.waAssertSpec) {
+					b, waA, err := p.build(keys)
+					if err != nil || len(b) == 0 {
+						continue
+					}
+					propSize := len(b) + len(waA.ClientDataJSONB64) + len(waA.SignatureB64)
+					if propSize < curSize {
+						refs = append(refs, probeRef{taskIdx: ti, raw: b, waAssertIn: waA, size: propSize, waAssertProp: p})
+						items = append(items, evalItem{Kind: st.cand.Kind, Input: b, WebAuthnAssertionInput: waA})
+						added++
+					}
+				}
+			}
 			if added == 0 {
 				st.grammarOn = false
 			}
@@ -271,7 +352,7 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 			return nil, err
 		}
 
-		bestPerTask := make(map[int]int) // taskIdx -> probe index
+		bestPerTask := make(map[int]int)
 		for pi, ref := range refs {
 			st := states[ref.taskIdx]
 			st.steps++
@@ -297,6 +378,9 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 			if ref.waIn != nil {
 				st.bestWA = ref.waIn
 			}
+			if ref.waAssertIn != nil {
+				st.bestWAAssert = ref.waAssertIn
+			}
 			if ref.cborProp != nil {
 				st.cborSpec = ref.cborProp
 			}
@@ -305,6 +389,9 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 			}
 			if ref.waProp != nil {
 				st.webauthnSpec = ref.waProp
+			}
+			if ref.waAssertProp != nil {
+				st.waAssertSpec = ref.waAssertProp
 			}
 		}
 	}
@@ -409,7 +496,13 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 	// Final single batched verification of all minimized PoCs.
 	finalItems := make([]evalItem, len(states))
 	for i, st := range states {
-		finalItems[i] = evalItem{Kind: st.cand.Kind, Input: st.best, KeyJWK: st.cand.KeyJWK, WebAuthnInput: st.bestWA}
+		finalItems[i] = evalItem{
+			Kind:                   st.cand.Kind,
+			Input:                  st.best,
+			KeyJWK:                 st.cand.KeyJWK,
+			WebAuthnInput:          st.bestWA,
+			WebAuthnAssertionInput: st.bestWAAssert,
+		}
 	}
 	finalRes, err := evalItemsParallel(ctx, finalItems, adapters)
 	if err != nil {
@@ -419,10 +512,11 @@ func MinimizeBatch(ctx context.Context, tasks []MinimizeTask, keys *cose.TestKey
 	out := make([]MinimizeResult, len(states))
 	for i, st := range states {
 		out[i] = MinimizeResult{
-			Input:    st.best,
-			WebAuthn: st.bestWA,
-			Steps:    st.steps,
-			Results:  finalRes[i],
+			Input:             st.best,
+			WebAuthn:          st.bestWA,
+			WebAuthnAssertion: st.bestWAAssert,
+			Steps:             st.steps,
+			Results:           finalRes[i],
 		}
 	}
 	return out, nil

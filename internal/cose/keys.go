@@ -4,14 +4,17 @@
 package cose
 
 import (
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha256"
+	"encoding/asn1"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math/big"
 
 	"github.com/DelaxSS/coselimbo/internal/cbor"
@@ -58,11 +61,13 @@ type TestKeys struct {
 	EdDSAKid  []byte
 }
 
+type asn1ECDSASig struct {
+	R, S *big.Int
+}
+
 // DefaultTestKeys deterministically derives P-256 (ES256) and Ed25519 (EdDSA)
 // key pairs from fixed domain-separated seeds so every run uses identical keys.
 func DefaultTestKeys() (*TestKeys, error) {
-	// Derive deterministic P-256 private scalar via crypto/ecdh so we avoid
-	// deprecated elliptic.ScalarBaseMult calls while staying 100% deterministic.
 	esSeed := sha256.Sum256([]byte("coselimbo-deterministic-es256-key-v1"))
 	ecdhPriv, err := ecdh.P256().NewPrivateKey(esSeed[:])
 	if err != nil {
@@ -93,7 +98,6 @@ func DefaultTestKeys() (*TestKeys, error) {
 		Y:   base64.RawURLEncoding.EncodeToString(yBytes),
 	}
 
-	// Derive deterministic Ed25519 key pair.
 	edSeed := sha256.Sum256([]byte("coselimbo-deterministic-eddsa-key-v1"))
 	edPriv := ed25519.NewKeyFromSeed(edSeed[:])
 	edPub := edPriv.Public().(ed25519.PublicKey)
@@ -117,6 +121,127 @@ func DefaultTestKeys() (*TestKeys, error) {
 	}, nil
 }
 
+// SignP256Deterministic computes a 100% deterministic P-256 ECDSA signature (r, s)
+// over a 32-byte SHA-256 digest without invoking crypto/rand or Go's internal
+// randutil.MaybeReadByte nondeterminism. Uses crypto/ecdh for scalar multiplication.
+func SignP256Deterministic(priv *ecdsa.PrivateKey, digest []byte, highS bool) (*big.Int, *big.Int, error) {
+	n := priv.Curve.Params().N
+	nMinus1 := new(big.Int).Sub(n, big.NewInt(1))
+	halfN := new(big.Int).Rsh(n, 1)
+
+	dBytes := make([]byte, 32)
+	priv.D.FillBytes(dBytes)
+	z := new(big.Int).SetBytes(digest)
+
+	for ctr := uint32(0); ctr < 1024; ctr++ {
+		h := sha256.New()
+		h.Write([]byte("coselimbo-deterministic-p256-nonce-v1"))
+		h.Write(dBytes)
+		h.Write(digest)
+		var cbuf [4]byte
+		binary.BigEndian.PutUint32(cbuf[:], ctr)
+		h.Write(cbuf[:])
+		kSeed := h.Sum(nil)
+
+		k := new(big.Int).SetBytes(kSeed)
+		k.Mod(k, nMinus1)
+		k.Add(k, big.NewInt(1)) // k in [1, N-1]
+
+		kBytes := make([]byte, 32)
+		k.FillBytes(kBytes)
+		ecdhK, err := ecdh.P256().NewPrivateKey(kBytes)
+		if err != nil {
+			continue
+		}
+		pubBytes := ecdhK.PublicKey().Bytes()
+		if len(pubBytes) != 65 || pubBytes[0] != 0x04 {
+			continue
+		}
+
+		r := new(big.Int).SetBytes(pubBytes[1:33])
+		r.Mod(r, n)
+		if r.Sign() == 0 {
+			continue
+		}
+
+		kInv := new(big.Int).ModInverse(k, n)
+		if kInv == nil {
+			continue
+		}
+		s := new(big.Int).Mul(r, priv.D)
+		s.Add(s, z)
+		s.Mul(s, kInv)
+		s.Mod(s, n)
+		if s.Sign() == 0 {
+			continue
+		}
+
+		isHigh := s.Cmp(halfN) > 0
+		if highS && !isHigh {
+			s = new(big.Int).Sub(n, s)
+		} else if !highS && isHigh {
+			s = new(big.Int).Sub(n, s)
+		}
+		return r, s, nil
+	}
+	return nil, nil, fmt.Errorf("failed to derive deterministic P-256 nonce")
+}
+
+// SignP256DERDeterministic computes a deterministic ASN.1 DER P-256 signature.
+func SignP256DERDeterministic(priv *ecdsa.PrivateKey, digest []byte, highS bool) ([]byte, error) {
+	r, s, err := SignP256Deterministic(priv, digest, highS)
+	if err != nil {
+		return nil, err
+	}
+	return asn1.Marshal(asn1ECDSASig{R: r, S: s})
+}
+
+// DeterministicECDSASigner wraps a P-256 *ecdsa.PrivateKey as a crypto.Signer
+// whose Sign method produces bit-identical ASN.1 DER signatures (for use with
+// x509.CreateCertificate).
+type DeterministicECDSASigner struct {
+	Priv *ecdsa.PrivateKey
+}
+
+func (s DeterministicECDSASigner) Public() crypto.PublicKey {
+	return &s.Priv.PublicKey
+}
+
+func (s DeterministicECDSASigner) Sign(_ io.Reader, digest []byte, _ crypto.SignerOpts) ([]byte, error) {
+	return SignP256DERDeterministic(s.Priv, digest, false)
+}
+
+// DeterministicReader yields deterministic pseudo-random bytes from a seed label.
+type DeterministicReader struct {
+	seed []byte
+	ctr  uint64
+	buf  []byte
+}
+
+func NewDeterministicReader(seed string) *DeterministicReader {
+	sum := sha256.Sum256([]byte(seed))
+	return &DeterministicReader{seed: sum[:]}
+}
+
+func (r *DeterministicReader) Read(p []byte) (int, error) {
+	written := 0
+	for written < len(p) {
+		if len(r.buf) == 0 {
+			h := sha256.New()
+			h.Write(r.seed)
+			var cbuf [8]byte
+			binary.BigEndian.PutUint64(cbuf[:], r.ctr)
+			h.Write(cbuf[:])
+			r.ctr++
+			r.buf = h.Sum(nil)
+		}
+		n := copy(p[written:], r.buf)
+		r.buf = r.buf[n:]
+		written += n
+	}
+	return written, nil
+}
+
 // SigStructure encodes the RFC 9052 §4.4 Sig_structure for COSE_Sign1:
 //
 //	Sig_structure = [
@@ -134,26 +259,15 @@ func SigStructure(bodyProtected, externalAAD, payload []byte) cbor.Raw {
 	)
 }
 
-// SignES256Raw computes an ES256 (P-256 + SHA-256) signature over Sig_structure
-// formatted as 64-byte IEEE P1363 raw r||s (RFC 9053 §2.1).
-// When highS is false, S is normalized to low-S (S <= N/2).
-// When highS is true, S is forced to high-S (S > N/2) to test ECDSA malleability.
+// SignES256Raw computes a deterministic ES256 (P-256 + SHA-256) signature over
+// Sig_structure formatted as 64-byte IEEE P1363 raw r||s (RFC 9053 §2.1).
 func SignES256Raw(priv *ecdsa.PrivateKey, bodyProtected, externalAAD, payload []byte, highS bool) ([]byte, error) {
 	tbs := SigStructure(bodyProtected, externalAAD, payload)
 	digest := sha256.Sum256(tbs)
 
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	r, s, err := SignP256Deterministic(priv, digest[:], highS)
 	if err != nil {
 		return nil, fmt.Errorf("ecdsa sign: %w", err)
-	}
-
-	n := priv.Curve.Params().N
-	halfN := new(big.Int).Rsh(n, 1)
-	isHigh := s.Cmp(halfN) > 0
-	if highS && !isHigh {
-		s = new(big.Int).Sub(n, s)
-	} else if !highS && isHigh {
-		s = new(big.Int).Sub(n, s)
 	}
 
 	sig := make([]byte, 64)
@@ -162,12 +276,11 @@ func SignES256Raw(priv *ecdsa.PrivateKey, bodyProtected, externalAAD, payload []
 	return sig, nil
 }
 
-// SignES256DER computes an ASN.1 DER-encoded ECDSA signature over Sig_structure.
-// RFC 9053 §2.1 requires raw r||s, so DER signatures MUST be rejected by COSE verifiers.
+// SignES256DER computes a deterministic ASN.1 DER-encoded ECDSA signature over Sig_structure.
 func SignES256DER(priv *ecdsa.PrivateKey, bodyProtected, externalAAD, payload []byte) ([]byte, error) {
 	tbs := SigStructure(bodyProtected, externalAAD, payload)
 	digest := sha256.Sum256(tbs)
-	return ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	return SignP256DERDeterministic(priv, digest[:], false)
 }
 
 // SignEdDSA computes a 64-byte Ed25519 signature over Sig_structure (RFC 9053 §2.2).

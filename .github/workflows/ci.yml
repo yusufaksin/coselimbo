@@ -39,7 +39,7 @@ jobs:
       - name: Run unit tests
         run: go test -count=1 ./...
 
-      - name: Smoke test live 12-library differential oracle
+      - name: Smoke test live 16-adapter differential oracle
         run: |
           go run ./cmd/coselimbo run
           test -s results/matrix.json

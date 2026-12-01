@@ -1,14 +1,18 @@
 # CoseLimbo
 
-Cross-library differential conformance harness, pathological wire-encoder, and grammar-guided fuzzer for **CBOR** (RFC 8949), **COSE** (`COSE_Sign1` / `COSE_Key`, RFC 9052/9053), and **WebAuthn / Passkey** registration attestation (W3C WebAuthn Level 2/3), modeled after [x509-limbo](https://github.com/C2SP/x509-limbo).
+Cross-library differential conformance harness, pathological wire-encoder, and grammar-guided fuzzer for **CBOR** (RFC 8949), **COSE** (`COSE_Sign1` / `COSE_Key`, RFC 9052/9053), and **WebAuthn / Passkey** registration & login ceremonies (W3C WebAuthn Level 2/3), modeled after [x509-limbo](https://github.com/C2SP/x509-limbo).
 
-Standard libraries refuse to emit malformed or non-canonical wire encodings by design. CoseLimbo includes a zero-dependency wire-level CBOR encoder that constructs pathological inputs deliberately (overlong integer widths, duplicate or type-colliding map keys, indefinite-length containers, trailing bytes, ECDSA high-S/DER signatures, off-curve P-256 keys, duplicate `clientDataJSON` keys), runs them against **12 real production libraries** across Go and Node.js, and flags both cross-library **divergences** (`ACCEPT` vs `REJECT` or parsed-field mismatches) and unanimous **silent spec violations** (cases where every tested library silently accepts an `Expected=REJECT` input).
+Standard libraries refuse to emit malformed or non-canonical wire encodings by design. CoseLimbo ships a zero-dependency CBOR wire encoder that constructs pathological inputs deliberately - overlong integers, duplicate or type-colliding keys, indefinite-length containers, trailing bytes, ECDSA high-S/DER/zero signatures, off-curve P-256 keys, malformed `fido-u2f`/`packed-x5c`/`tpm` attestations, `signCount` rollbacks, and duplicate `clientDataJSON` keys. It runs **110 static test vectors** and grammar-guided fuzz campaigns against **16 real production library adapters** across Go and Node.js, reporting:
+
+- **Cross-library Divergences** (`ACCEPT` vs `REJECT` or parsed-field mismatches)
+- **Silent Spec Violations** (`Expected=REJECT` inputs unanimously accepted by all participating libraries)
+- **Unhandled Crashes / Potential DoS CVEs** (Go panics, Node `TypeError` / `RangeError` / `DataView` out-of-bounds reads)
 
 ## Live Scorecard
 
-Running `coselimbo run` writes a zero-CDN, single-file static HTML scorecard to `docs/index.html` (ready for GitHub Pages) and `results/scorecard.html`, alongside `results/matrix.json` and `results/report.md`.
+View the live scorecard at **[https://coselimbo.aksin.dev](https://coselimbo.aksin.dev)**. Running `coselimbo run` regenerates the self-contained static HTML scorecard at `docs/index.html` and `results/scorecard.html`, alongside `results/matrix.json` and `results/report.md`.
 
-## Tested Production Libraries (12 Adapters)
+## Tested Production Libraries (16 Adapters across 4 Layers)
 
 | Adapter | Language | Library & Version | Layer |
 |---|---|---|---|
@@ -24,25 +28,39 @@ Running `coselimbo run` writes a zero-CDN, single-file static HTML scorecard to 
 | `node-cbor2` | Node.js | `cbor2` `2.4.2` | `cbor` |
 | `go-webauthn` | Go | `github.com/go-webauthn/webauthn` `v0.18.2` | `webauthn_attestation` |
 | `node-simplewebauthn` | Node.js | `@simplewebauthn/server` `14.1.0` | `webauthn_attestation` |
+| `node-fido2-lib` | Node.js | `fido2-lib` `4.0.2` | `webauthn_attestation` |
+| `go-webauthn-assert` | Go | `github.com/go-webauthn/webauthn` `v0.18.2` | `webauthn_assertion` |
+| `node-simplewebauthn-assert` | Node.js | `@simplewebauthn/server` `14.1.0` | `webauthn_assertion` |
+| `node-fido2-lib-assert` | Node.js | `fido2-lib` `4.0.2` | `webauthn_assertion` |
 
-## Selected Live Findings
+Corpus breakdown (**110 cases total** -> **47 divergences**, **5 crashes**, **25 spec violations**, **2 unanimous silent violations**):
+- **WebAuthn Registration (`webauthn_attestation`):** 42 cases (`none`, `packed` self + X.509 `x5c`, `fido-u2f`, malformed `tpm`, `COSE_Key`, `authData`, `clientDataJSON`, origin)
+- **WebAuthn Login / Assertion (`webauthn_assertion`):** 25 cases (`signCount` rollback/equal/zero, cross-ceremony `webauthn.create` replay, flags, `ED=1` extensions, DER/raw/zero/high-S/truncated signatures)
+- **COSE (`cose_sign1`):** 30 cases (ES256/EdDSA, duplicate/conflicting headers, `crit`, indefinite-length, wrong tags, ECDSA malleability)
+- **CBOR & `COSE_Key` (`cbor`):** 13 cases (non-canonical widths, duplicate/colliding keys, deep nesting, float16 `-0.0`/NaN, tags, trailing garbage, and the 17B `ugorji` corruption vector)
 
-The table below summarizes concrete divergences and spec violations reproduced directly by CoseLimbo's 70-case corpus and grammar-guided fuzzer (`--seed 42 --iters 250`):
+## Selected Live Findings (`v0.2.0`)
 
-| Layer | Affected Library | Finding | Evidence / Impact |
+Concrete crashes, API footguns, data-corruption bugs, and spec violations reproduced directly by CoseLimbo's 110-case corpus and 600-iteration fuzzer (`--seed 1337 --iters 600`):
+
+| Layer | Affected Library | Severity / Class | Evidence & Impact |
 |---|---|---|---|
-| CBOR (Fuzzer) | `ugorji/go/codec v1.3.2` | Stale tail-byte corruption on duplicate map key type change | 21B PoC `a40126035f426161426262ff039f0102ff20f98000` repeats key `3` (`indef bstr "aabb"` then `indef array [1,2]`). Other decoders yield `[1,2]`; `ugorji` overwrites the first 2 bytes of the reused byte slice and leaves stale `"bb"` (`h'01026262'`). |
-| CBOR | `ugorji/go/codec v1.3.2` | Silent trailing garbage acceptance | Only CBOR adapter out of 7 that accepts `cbor-trailing-garbage` (RFC 8949 §5.1). |
-| CBOR | `cbor-x 1.6.9` | Integer-to-string key coercion clobbers `COSE_Key` / headers | Default plain-Object decoding collapses integer key `1` into string `"1"`, silently dropping `1: -7` in `{1: -7, "1": -8}` and `1: "EC2"` in `cose-key-type-confusion`. |
-| COSE | `ldclabs/cose v1.4.0` | Wrong CBOR tag confusion (Tag 98 / Tag 999 accepted as `COSE_Sign1`) | Strips arbitrary CBOR tags before unmarshaling, accepting `cose-wrong-tag-98` (`COSE_Sign`) and `cose-wrong-tag-999` while `go-cose` and `cose-js` reject both. Also accepts unprotected-only `alg`. |
-| COSE | `cose-js 0.9.0` | Unprotected `alg`, ignored `crit`, indefinite-length acceptance, and `body_protected` re-encoding | Accepts `cose-alg-only-unprotected`, `cose-crit-missing-referenced-label`, `cose-crit-empty-array`, `cose-crit-in-unprotected`, `cose-prot-indef-bstr`, and `cose-indef-outer-array`. Rejects valid `cose-prot-noncanonical-alg-width` because it re-encodes `body_protected` before verifying `Sig_structure`. |
-| COSE | `veraison/go-cose v1.3.0`, `ldclabs/cose v1.4.0`, `cose-js 0.9.0` | Unanimous `crit` handling gaps & cross-bucket header duplicates | All 3 COSE verifiers accept `cose-crit-unknown-label` (`crit=[999]`) and `cose-crit-duplicate-label` (`crit=[1,1]`). Both `veraison/go-cose` and `cose-js` also accept conflicting `alg`/`kid` across protected and unprotected buckets (rejected by `ldclabs/cose`). |
-| WebAuthn | `go-webauthn v0.18.2` & `@simplewebauthn/server 14.1.0` | Unanimous registration of invalid `COSE_Key` and duplicate `clientDataJSON` keys | Both Passkey server libraries accept an off-curve P-256 point (`(x, y^1)`), `alg=-7` paired with `kty=1` (OKP), 31-byte and 33-byte P-256 `x` coordinates, and duplicate `"origin"` / `"challenge"` JSON keys (last-key-wins). |
-| WebAuthn | `go-webauthn v0.18.2` vs `@simplewebauthn/server 14.1.0` | Origin normalization & non-canonical CBOR int width divergence | `go-webauthn` accepts `https://example.com/` (RFC 6454 trailing-slash violation), `https://example.com:443`, `https://EXAMPLE.COM`, and non-canonical 2/4-byte integer widths inside `COSE_Key`; `@simplewebauthn/server` rejects all four. |
+| WebAuthn Reg (Fuzzer) | `@simplewebauthn/server 14.1.0` | `CRASH / DoS` (`TypeError`) | Wrapping `attestationObject` in any CBOR tag (e.g. Tag `999` or `55799`) causes the CBOR decoder to return a `Tag` object instead of a `Map`, crashing with unhandled `TypeError: decodedAttestationObject.get is not a function`. |
+| WebAuthn Reg | `@simplewebauthn/server 14.1.0` | `CRASH / DoS` (`TypeError`) | Empty `x5c: []` in `packed` attestation (`webauthn-packed-x5c-empty-array`) passes `undefined` to the cert decoder, crashing with unhandled `TypeError: Expected ArrayBuffer, SharedArrayBuffer, or ArrayBufferView`. |
+| WebAuthn Reg | `@simplewebauthn/server 14.1.0` & `fido2-lib 4.0.2` | `CRASH / DoS` (`RangeError`) | Truncated or `0xffff`-length TPM `certInfo` / `pubArea` triggers unhandled `RangeError: Offset is outside the bounds of the DataView` (4/4 TPM cases in `@simplewebauthn/server`, 2/4 in `fido2-lib`). `go-webauthn` returns clean errors with 0 panics. |
+| WebAuthn Login (Fuzzer) | `fido2-lib 4.0.2` | `CRASH / DoS` (`RangeError`) | 27-byte truncated login `authenticatorData` (`< 37` bytes) lacks bounds checking before `DataView` reads, throwing unhandled `RangeError: Offset is outside the bounds of the DataView`. |
+| WebAuthn Login | `go-webauthn v0.18.2` | `API Footgun / DIVERGENCE` | `ValidateLogin` returns `err == nil` (`ACCEPT`) on `signCount` rollback (`5 < 10`), stalled (`10 == 10`), and reset (`0 < 10`), only setting `cred.Authenticator.CloneWarning = true`. W3C WebAuthn §7.2 leaves enforcement policy to the RP, but callers checking only `err != nil` permit rolled-back logins; `@simplewebauthn/server` and `fido2-lib` hard-reject all three. |
+| WebAuthn Reg & Login | `fido2-lib 4.0.2` | `SPEC_VIOLATION` (Parser Smuggling) | Silently accepts trailing garbage bytes in `authData` when `ED=0` (both registration and login), duplicate CBOR extension map keys (`ED=1`) on login, indefinite-length `attestationObject` map (`0xbf..0xff`), and non-zero `fido-u2f` AAGUID. |
+| WebAuthn Reg (Fuzzer) | `@simplewebauthn/server 14.1.0` | `SPEC_VIOLATION` (Trailing Bytes) | Accepts trailing garbage bytes appended after the `attestationObject` CBOR map (`finding-29`), rejected by `go-webauthn` and `fido2-lib`. |
+| WebAuthn Reg & Login | `go-webauthn v0.18.2`, `@simplewebauthn/server 14.1.0`, `fido2-lib 4.0.2` | `SPEC_VIOLATION` / `SPEC_AMBIGUOUS` | All 3 libraries accept 33-byte P-256 `x` coordinates (unanimous silent violation) and duplicate `clientDataJSON` keys (`"origin"`, `"challenge"`, `"type"`, RFC 8259 §4 `SHOULD`). Both `go-webauthn` and `@simplewebauthn/server` also register off-curve P-256 points, `alg=-7` + `kty=1` OKP keys, and 31-byte `x` coordinates (rejected by `fido2-lib`). `go-webauthn` accepts `https://example.com/` trailing slash and non-zero `fido-u2f` AAGUID (shared with `fido2-lib`). |
+| CBOR | `ugorji/go/codec v1.3.2` | Data Corruption | 17B static vector `cbor-ugorji-dup-indef-bstr-to-array` (`a30127035f426161426262ff039f0102ff`) repeats key `3` (`indef bstr "aabb"` then `indef array [1,2]`). Other decoders yield `[1,2]`; `ugorji` overwrites the reused byte slice prefix and leaves stale `"bb"` bytes (`h'01026262'`). Also the only CBOR adapter (out of 7) accepting `cbor-trailing-garbage`. |
+| CBOR | `cbor-x 1.6.9` | Key Coercion Loss | Default plain-Object decoding coerces integer key `1` to string `"1"`, silently clobbering `1: -7` in `{1: -7, "1": -8}` and `COSE_Key` fields. |
+| COSE | `ldclabs/cose v1.4.0` | Tag Confusion | `key/cbor.go` omits `TagsMd: TagsForbidden` in `fxamacker/cbor` `DecOptions` (defaulting to `TagsAllowed`), so `key.UnmarshalCBOR` silently unwraps Tag 98 (`COSE_Sign`) and Tag 999 as `COSE_Sign1`. Also accepts unprotected-only `alg`. |
+| COSE | `cose-js 0.9.0` | `SPEC_VIOLATION` / Re-encode Bug | Accepts unprotected `alg`, ignores `crit` headers, accepts indefinite-length outer array/bstr, and fails valid `cose-prot-noncanonical-alg-width` by re-encoding `body_protected` before `Sig_structure` verification. |
 
 ## Quickstart
 
-Requirements: Go 1.24+ (tested on Go 1.27.2) and Node.js 24+.
+Requirements: Go 1.26+ (tested on Go 1.27.2) and Node.js 24+.
 
 ```bash
 # 1. Install Node.js harness dependencies
@@ -50,11 +68,11 @@ cd harnesses/node
 npm ci --no-audit --no-fund
 cd ../..
 
-# 2. Run the 70-case corpus across all 12 production libraries
+# 2. Run the 110-case corpus across all 16 production adapters
 go run ./cmd/coselimbo run
 
-# 3. Run the deterministic grammar-guided fuzzer + delta-minimizer
-go run ./cmd/coselimbo fuzz --seed 42 --iters 250
+# 3. Run the deterministic 4-layer grammar-guided fuzzer + delta-minimizer
+go run ./cmd/coselimbo fuzz --seed 1337 --iters 600
 
 # 4. List all corpus vectors
 go run ./cmd/coselimbo list
@@ -68,10 +86,10 @@ On Windows PowerShell where `npm.ps1` execution policy may be restricted, invoke
 
 ### Generated Artifacts
 
-- `results/matrix.json` - Full machine-readable matrix, wire hex, verdicts, and compliance stats.
-- `results/report.md` - Markdown summary of divergences, silent spec violations, and adapter matrices.
-- `results/scorecard.html` and `docs/index.html` - Self-contained dark-themed interactive scorecard.
-- `results/fuzz_findings.json` - Deduplicated, delta-minimized PoC vectors from `coselimbo fuzz`.
+- `results/matrix.json` - Full machine-readable matrix, wire hex, crash flags, verdicts, and compliance stats.
+- `results/report.md` - Markdown summary of crashes, divergences, silent spec violations, and per-layer tables.
+- `results/scorecard.html` and `docs/index.html` - Self-contained static HTML scorecard.
+- `results/fuzz_findings.json` - Deduplicated, delta-minimized crash and divergence PoC vectors from `coselimbo fuzz`.
 
 ## Adding a New Language Adapter
 
@@ -86,12 +104,13 @@ External harnesses communicate via a single batch **JSON stdin -> stdout** proto
     "kind": "cose_sign1",
     "input_hex": "d28443a10126...",
     "key_jwk": { "kty": "EC", "crv": "P-256", "alg": "ES256", "kid": "es256-key-1", "x": "...", "y": "..." },
-    "webauthn_input": null
+    "webauthn_input": null,
+    "webauthn_assertion_input": null
   }
 ]
 ```
 
-Supported `kind` values: `"cbor"`, `"cose_sign1"`, `"webauthn_attestation"`.
+Supported `kind` values: `"cbor"`, `"cose_sign1"`, `"webauthn_attestation"`, `"webauthn_assertion"`.
 
 ### Response Schema (`[]Response`)
 
@@ -110,12 +129,12 @@ Supported `kind` values: `"cbor"`, `"cose_sign1"`, `"webauthn_attestation"`.
 ```
 
 Valid `status` values:
-- `ACCEPT` - Input parsed and (for COSE/WebAuthn) cryptographically verified.
-- `REJECT` - Input rejected as malformed or invalid.
-- `UNSUPPORTED` - Feature/algorithm is intentionally unimplemented (excluded from divergence detection so missing algorithms do not create false positives).
-- `ERROR` - Harness crash, panic, or protocol failure.
+- `ACCEPT` - Input parsed and cryptographically verified.
+- `REJECT` - Input cleanly rejected as malformed or invalid.
+- `UNSUPPORTED` - Feature/algorithm intentionally unimplemented (excluded from divergence detection).
+- `ERROR` - Unhandled Go panic, JS `TypeError`/`RangeError`/OOB crash, or harness failure (flagged as `CRASH / POTENTIAL DoS CVE`).
 
-Register new subprocess adapters (e.g., Rust `coset`/`ciborium`, Python `pycose`/`cbor2`, Java/C) via `harness.NewSubprocessAdapter(...)` in `internal/harness/registry.go`.
+Register new subprocess adapters (e.g. Rust `coset`/`webauthn-rs`, Python `py_webauthn`/`pycose`) via `harness.NewSubprocessAdapter(...)` in `internal/harness/registry.go`.
 
 ## Project Architecture
 
@@ -124,20 +143,20 @@ Register new subprocess adapters (e.g., Rust `coset`/`ciborium`, Python `pycose`
 ├── cmd/coselimbo/           # CLI entrypoint (run, fuzz, list)
 ├── internal/
 │   ├── cbor/                # Zero-dependency canonical + pathological CBOR wire-encoder
-│   ├── cose/                # Deterministic ES256/EdDSA keys, Sig_structure signing, 42-case CBOR/COSE corpus
-│   ├── webauthn/            # Deterministic WebAuthn L2/L3 fixture & 28-case Passkey corpus
-│   ├── harness/             # Batch JSON protocol, subprocess runner, 6 Go adapters + registry
-│   ├── oracle/              # Divergence detection, UNSUPPORTED filtering, SPEC_VIOLATION & compliance engine
-│   ├── mutate/              # Grammar-guided CBOR/COSE/WebAuthn mutator + lockstep batched delta-minimizer
+│   ├── cose/                # Deterministic ES256/EdDSA keys, Sig_structure signing, 43-case CBOR/COSE corpus
+│   ├── webauthn/            # 42-case Registration (none/packed/fido-u2f/tpm) + 25-case Login/Assertion corpora
+│   ├── harness/             # Batch JSON protocol, subprocess runner, Go adapters + 16-adapter registry
+│   ├── oracle/              # Divergence detection, UNSUPPORTED filtering, SPEC_VIOLATION & CRASH tracking
+│   ├── mutate/              # 4-layer deterministic grammar mutator + batched delta-minimizer + CRASH prioritizer
 │   └── report/              # Matrix JSON, Markdown report, terminal summary, and static HTML scorecard
-├── harnesses/node/          # 6 Node.js harness scripts (cose-js, cbor-x, cbor, cborg, cbor2, @simplewebauthn/server)
-├── docs/index.html          # GitHub Pages static HTML scorecard
+├── harnesses/node/          # Node.js harnesses (cose-js, cbor-x, cbor, cborg, cbor2, @simplewebauthn/server, fido2-lib)
+├── docs/                    # GitHub Pages static HTML scorecard (index.html, CNAME)
 └── .github/workflows/ci.yml # Go + Node 24 CI verification workflow
 ```
 
 ## Responsible Disclosure
 
-CoseLimbo is a defensive conformance testing and protocol security research harness intended to help library maintainers and Relying Parties harden CBOR, COSE, and WebAuthn/Passkey implementations. All tests run locally against deterministic synthetic keys and fixtures (`example.com`). If you use CoseLimbo to uncover an exploitable vulnerability in a third-party library or service, please report it privately to the respective maintainers through their security disclosure channels before publishing exploits.
+All tests run locally against deterministic synthetic keys and `example.com` fixtures. Report any exploitable library vulnerabilities privately to the respective maintainers before public disclosure.
 
 ## License
 

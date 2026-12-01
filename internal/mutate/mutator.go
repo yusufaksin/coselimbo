@@ -12,18 +12,20 @@ import (
 
 // Candidate is a single mutated fuzz input paired with its grammar recipe.
 type Candidate struct {
-	ID        string
-	Kind      string // "cbor" | "cose_sign1" | "webauthn_attestation"
-	Seed      int64
-	Iter      int
-	Mutations []string
-	Input     []byte
-	KeyJWK    *cose.KeyJWK
-	WebAuthn  *cose.WebAuthnInput
+	ID                string
+	Kind              string // "cbor" | "cose_sign1" | "webauthn_attestation" | "webauthn_assertion"
+	Seed              int64
+	Iter              int
+	Mutations         []string
+	Input             []byte
+	KeyJWK            *cose.KeyJWK
+	WebAuthn          *cose.WebAuthnInput
+	WebAuthnAssertion *cose.WebAuthnAssertionInput
 
 	coseSpec     *coseMutSpec
 	cborSpec     *cborMutSpec
 	webauthnSpec *webauthnMutSpec
+	waAssertSpec *webauthnAssertionMutSpec
 }
 
 type tagWrapSpec struct {
@@ -204,7 +206,7 @@ func (s *coseMutSpec) build(keys *cose.TestKeys) ([]byte, *cose.KeyJWK, error) {
 }
 
 // GenerateCandidates deterministically creates `iters` structure-aware mutated
-// COSE_Sign1, CBOR, and WebAuthn/Passkey candidates using the given seed.
+// COSE_Sign1, CBOR, WebAuthn Attestation, and WebAuthn Assertion candidates.
 func GenerateCandidates(seed int64, iters int, keys *cose.TestKeys) ([]Candidate, error) {
 	if iters <= 0 {
 		return nil, fmt.Errorf("iters must be positive, got %d", iters)
@@ -213,7 +215,7 @@ func GenerateCandidates(seed int64, iters int, keys *cose.TestKeys) ([]Candidate
 	out := make([]Candidate, 0, iters)
 
 	for i := 0; i < iters; i++ {
-		switch i % 3 {
+		switch i % 4 {
 		case 0:
 			c, err := generateCOSECandidate(rng, seed, i, keys)
 			if err != nil {
@@ -227,6 +229,12 @@ func GenerateCandidates(seed int64, iters int, keys *cose.TestKeys) ([]Candidate
 			c, err := generateWebAuthnCandidate(rng, seed, i, keys)
 			if err != nil {
 				return nil, fmt.Errorf("iter %d webauthn: %w", i, err)
+			}
+			out = append(out, c)
+		case 3:
+			c, err := generateWebAuthnAssertionCandidate(rng, seed, i, keys)
+			if err != nil {
+				return nil, fmt.Errorf("iter %d webauthn_assertion: %w", i, err)
 			}
 			out = append(out, c)
 		}

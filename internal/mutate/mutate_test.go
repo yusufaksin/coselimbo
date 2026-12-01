@@ -20,20 +20,20 @@ func TestGenerateCandidatesDeterministicAndBalanced(t *testing.T) {
 		t.Fatalf("DefaultTestKeys: %v", err)
 	}
 
-	c1, err := GenerateCandidates(42, 45, keys)
+	c1, err := GenerateCandidates(42, 48, keys)
 	if err != nil {
 		t.Fatalf("GenerateCandidates #1: %v", err)
 	}
-	c2, err := GenerateCandidates(42, 45, keys)
+	c2, err := GenerateCandidates(42, 48, keys)
 	if err != nil {
 		t.Fatalf("GenerateCandidates #2: %v", err)
 	}
 
-	if len(c1) != 45 {
-		t.Fatalf("len=%d, want 45", len(c1))
+	if len(c1) != 48 {
+		t.Fatalf("len=%d, want 48", len(c1))
 	}
 
-	var coseCnt, cborCnt, waCnt int
+	var coseCnt, cborCnt, waCnt, waAssertCnt int
 	for i := range c1 {
 		if c1[i].ID != c2[i].ID || c1[i].Kind != c2[i].Kind {
 			t.Fatalf("iter %d metadata nondeterministic", i)
@@ -41,12 +41,12 @@ func TestGenerateCandidatesDeterministicAndBalanced(t *testing.T) {
 		if len(c1[i].Mutations) == 0 || len(c1[i].Input) == 0 {
 			t.Fatalf("iter %d missing mutations or bytes", i)
 		}
+		if !bytes.Equal(c1[i].Input, c2[i].Input) {
+			t.Fatalf("iter %d (%s) wire bytes nondeterministic", i, c1[i].Kind)
+		}
 		switch c1[i].Kind {
 		case cose.KindCBOR:
 			cborCnt++
-			if !bytes.Equal(c1[i].Input, c2[i].Input) {
-				t.Fatalf("iter %d CBOR bytes nondeterministic", i)
-			}
 		case cose.KindCOSESign1:
 			coseCnt++
 		case cose.KindWebAuthnAttestation:
@@ -54,12 +54,33 @@ func TestGenerateCandidatesDeterministicAndBalanced(t *testing.T) {
 			if c1[i].WebAuthn == nil || c1[i].WebAuthn.AttestationObjectB64 == "" || c1[i].WebAuthn.ClientDataJSONB64 == "" {
 				t.Fatalf("iter %d missing WebAuthnInput payload", i)
 			}
+			if *c1[i].WebAuthn != *c2[i].WebAuthn {
+				t.Fatalf("iter %d WebAuthnInput nondeterministic", i)
+			}
+		case cose.KindWebAuthnAssertion:
+			waAssertCnt++
+			if c1[i].WebAuthnAssertion == nil || c1[i].WebAuthnAssertion.AuthDataB64 == "" || c1[i].WebAuthnAssertion.ClientDataJSONB64 == "" {
+				t.Fatalf("iter %d missing WebAuthnAssertionInput payload", i)
+			}
+			if *c1[i].WebAuthnAssertion != *c2[i].WebAuthnAssertion {
+				t.Fatalf("iter %d WebAuthnAssertionInput nondeterministic", i)
+			}
 		default:
 			t.Fatalf("iter %d unexpected kind %q", i, c1[i].Kind)
 		}
 	}
-	if coseCnt != 15 || cborCnt != 15 || waCnt != 15 {
-		t.Fatalf("expected 15/15/15 split, got cose=%d cbor=%d webauthn=%d", coseCnt, cborCnt, waCnt)
+	if coseCnt != 12 || cborCnt != 12 || waCnt != 12 || waAssertCnt != 12 {
+		t.Fatalf("expected 12/12/12/12 split, got cose=%d cbor=%d att=%d assert=%d", coseCnt, cborCnt, waCnt, waAssertCnt)
+	}
+}
+
+func TestCrashSignaturePrioritizedEvenOnUnanimousError(t *testing.T) {
+	sig := DivergenceSignature(cose.KindWebAuthnAttestation, map[string]harness.Response{
+		"go-webauthn":         {Status: harness.StatusError, Error: "PANIC: slice bounds out of range"},
+		"node-simplewebauthn": {Status: harness.StatusReject, Error: "invalid tpm"},
+	})
+	if !strings.HasPrefix(sig, "CRASH|webauthn_attestation|") {
+		t.Fatalf("expected CRASH signature prefix, got %q", sig)
 	}
 }
 

@@ -38,12 +38,13 @@ func WriteMarkdownReport(path string, r *oracle.Report) error {
 	var b strings.Builder
 	b.WriteString("# CoseLimbo Differential Oracle Report\n\n")
 	fmt.Fprintf(&b, "- **Generated At (UTC):** `%s`\n", r.GeneratedAt)
-	fmt.Fprintf(&b, "- **Total Cases:** %d (`COSE_Sign1`: %d, `CBOR / COSE_Key`: %d, `WebAuthn / Passkey`: %d)\n",
-		r.Summary.TotalCases, r.Summary.COSESign1Cases, r.Summary.CBORCases, r.Summary.WebAuthnCases)
-	fmt.Fprintf(&b, "- **Total Divergences:** **%d** (`COSE_Sign1`: %d, `CBOR / COSE_Key`: %d, `WebAuthn / Passkey`: %d)\n",
-		r.Summary.TotalDivergences, r.Summary.COSESign1Divergent, r.Summary.CBORDivergent, r.Summary.WebAuthnDivergent)
+	fmt.Fprintf(&b, "- **Total Cases:** %d (`COSE_Sign1`: %d, `CBOR / COSE_Key`: %d, `WebAuthn Attestation`: %d, `WebAuthn Assertion`: %d)\n",
+		r.Summary.TotalCases, r.Summary.COSESign1Cases, r.Summary.CBORCases, r.Summary.WebAuthnCases, r.Summary.WebAuthnAssertionCases)
+	fmt.Fprintf(&b, "- **Total Divergences:** **%d** (`COSE_Sign1`: %d, `CBOR / COSE_Key`: %d, `WebAuthn Attestation`: %d, `WebAuthn Assertion`: %d)\n",
+		r.Summary.TotalDivergences, r.Summary.COSESign1Divergent, r.Summary.CBORDivergent, r.Summary.WebAuthnDivergent, r.Summary.WebAuthnAssertionDivergent)
 	fmt.Fprintf(&b, "- **Divergence Breakdown:** Status mismatches: %d | Parsed-field mismatches: %d\n",
 		r.Summary.StatusDivergences, r.Summary.FieldDivergences)
+	fmt.Fprintf(&b, "- **CRASH / Potential DoS CVE Cases:** **%d**\n", r.Summary.CrashCases)
 	fmt.Fprintf(&b, "- **Spec Violations:** **%d** (including **%d** unanimous silent violations hidden under `AGREE`)\n\n",
 		r.Summary.SpecViolations, r.Summary.SilentSpecViolations)
 
@@ -63,6 +64,27 @@ func WriteMarkdownReport(path string, r *oracle.Report) error {
 	coseAdapters := adapterNamesForKind(r.Adapters, cose.KindCOSESign1)
 	cborAdapters := adapterNamesForKind(r.Adapters, cose.KindCBOR)
 	waAdapters := adapterNamesForKind(r.Adapters, cose.KindWebAuthnAttestation)
+	waAssertAdapters := adapterNamesForKind(r.Adapters, cose.KindWebAuthnAssertion)
+
+	// Highlighted Crash / Potential DoS CVE section
+	if r.Summary.CrashCases > 0 {
+		b.WriteString("## CRASH / Potential DoS CVE Findings\n\n")
+		b.WriteString("| Case ID | Kind | Crashing Adapters | Error Details |\n")
+		b.WriteString("|---|---|---|---|\n")
+		for _, c := range r.Cases {
+			if !c.CrashDetected {
+				continue
+			}
+			var errs []string
+			for _, ad := range c.CrashAdapters {
+				errs = append(errs, fmt.Sprintf("%s: %s", ad, c.Results[ad].Error))
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s |\n",
+				c.ID, c.Kind, escapePipes(strings.Join(c.CrashAdapters, ", ")),
+				escapePipes(strings.Join(errs, "; ")))
+		}
+		b.WriteString("\n")
+	}
 
 	// Highlighted Spec Violations (especially silent unanimous ones!)
 	b.WriteString("## Spec Violations (Expected=REJECT Accepted)\n\n")
@@ -91,7 +113,10 @@ func WriteMarkdownReport(path string, r *oracle.Report) error {
 	writeDivergenceSection(&b, "COSE_Sign1 Divergences", cose.KindCOSESign1, coseAdapters, r.Cases)
 	writeDivergenceSection(&b, "CBOR & COSE_Key Divergences", cose.KindCBOR, cborAdapters, r.Cases)
 	if len(waAdapters) > 0 {
-		writeDivergenceSection(&b, "WebAuthn / Passkey Divergences", cose.KindWebAuthnAttestation, waAdapters, r.Cases)
+		writeDivergenceSection(&b, "WebAuthn Attestation Divergences", cose.KindWebAuthnAttestation, waAdapters, r.Cases)
+	}
+	if len(waAssertAdapters) > 0 {
+		writeDivergenceSection(&b, "WebAuthn Login / Assertion Divergences", cose.KindWebAuthnAssertion, waAssertAdapters, r.Cases)
 	}
 
 	// Full Matrix section
@@ -99,7 +124,10 @@ func WriteMarkdownReport(path string, r *oracle.Report) error {
 	writeMatrixTable(&b, "COSE_Sign1 Corpus", cose.KindCOSESign1, coseAdapters, r.Cases)
 	writeMatrixTable(&b, "CBOR & COSE_Key Corpus", cose.KindCBOR, cborAdapters, r.Cases)
 	if len(waAdapters) > 0 {
-		writeMatrixTable(&b, "WebAuthn / Passkey Corpus", cose.KindWebAuthnAttestation, waAdapters, r.Cases)
+		writeMatrixTable(&b, "WebAuthn Attestation Corpus", cose.KindWebAuthnAttestation, waAdapters, r.Cases)
+	}
+	if len(waAssertAdapters) > 0 {
+		writeMatrixTable(&b, "WebAuthn Login / Assertion Corpus", cose.KindWebAuthnAssertion, waAssertAdapters, r.Cases)
 	}
 
 	return os.WriteFile(path, []byte(b.String()), 0o644)
@@ -208,21 +236,34 @@ func formatCell(resp harness.Response) string {
 // RenderTerminalSummary writes a clean, concise differential summary to w.
 func RenderTerminalSummary(w io.Writer, r *oracle.Report) {
 	fmt.Fprintf(w, "=== CoseLimbo Differential Oracle ===\n")
-	fmt.Fprintf(w, "Cases: %d total (%d COSE_Sign1, %d CBOR/COSE_Key, %d WebAuthn/Passkey)\n",
-		r.Summary.TotalCases, r.Summary.COSESign1Cases, r.Summary.CBORCases, r.Summary.WebAuthnCases)
-	fmt.Fprintf(w, "Divergences: %d total (%d COSE_Sign1, %d CBOR/COSE_Key, %d WebAuthn/Passkey | %d status, %d field)\n",
-		r.Summary.TotalDivergences, r.Summary.COSESign1Divergent, r.Summary.CBORDivergent, r.Summary.WebAuthnDivergent,
+	fmt.Fprintf(w, "Cases: %d total (%d COSE_Sign1, %d CBOR/COSE_Key, %d WebAuthn Attestation, %d WebAuthn Assertion)\n",
+		r.Summary.TotalCases, r.Summary.COSESign1Cases, r.Summary.CBORCases, r.Summary.WebAuthnCases, r.Summary.WebAuthnAssertionCases)
+	fmt.Fprintf(w, "Divergences: %d total (%d COSE_Sign1, %d CBOR, %d Attestation, %d Assertion | %d status, %d field)\n",
+		r.Summary.TotalDivergences, r.Summary.COSESign1Divergent, r.Summary.CBORDivergent, r.Summary.WebAuthnDivergent, r.Summary.WebAuthnAssertionDivergent,
 		r.Summary.StatusDivergences, r.Summary.FieldDivergences)
-	fmt.Fprintf(w, "Spec Violations: %d total (%d silent unanimous under AGREE)\n\n",
-		r.Summary.SpecViolations, r.Summary.SilentSpecViolations)
+	fmt.Fprintf(w, "CRASH / Potential DoS CVE: %d | Spec Violations: %d (%d silent unanimous under AGREE)\n\n",
+		r.Summary.CrashCases, r.Summary.SpecViolations, r.Summary.SilentSpecViolations)
 
 	fmt.Fprintf(w, "Adapters:\n")
 	for _, ad := range r.Adapters {
 		s := r.Summary.PerAdapter[ad.Name]
-		fmt.Fprintf(w, "  - %-22s [%-7s | %-20s] acc=%-2d rej=%-2d uns=%-2d err=%d | RFC=%5.1f%% (%d/%d)\n",
+		fmt.Fprintf(w, "  - %-26s [%-7s | %-20s] acc=%-2d rej=%-2d uns=%-2d err=%d | RFC=%5.1f%% (%d/%d)\n",
 			ad.Name, ad.Language, ad.SupportedKind,
 			s.Accept, s.Reject, s.Unsupported, s.Error,
 			s.CompliancePct, s.SpecCompliant, s.SpecExpected)
+	}
+
+	if r.Summary.CrashCases > 0 {
+		fmt.Fprintf(w, "\n!!! CRASH / POTENTIAL DoS CVE FINDINGS !!!\n")
+		for _, c := range r.Cases {
+			if !c.CrashDetected {
+				continue
+			}
+			fmt.Fprintf(w, "  [CRASH/DoS] %-38s (%s) adapters=%v\n", c.ID, c.Kind, c.CrashAdapters)
+			for _, ad := range c.CrashAdapters {
+				fmt.Fprintf(w, "      -> %s: %s\n", ad, c.Results[ad].Error)
+			}
+		}
 	}
 
 	fmt.Fprintf(w, "\nDivergences:\n")
@@ -271,10 +312,14 @@ func adapterNamesForKind(adapters []oracle.AdapterMeta, kind string) []string {
 func truncate(s string, max int) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.TrimSpace(s)
-	if len(s) <= max {
+	r := []rune(s)
+	if len(r) <= max {
 		return s
 	}
-	return s[:max-3] + "..."
+	if max <= 3 {
+		return string(r[:max])
+	}
+	return string(r[:max-3]) + "..."
 }
 
 func escapePipes(s string) string {

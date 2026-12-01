@@ -53,6 +53,50 @@ func (a *GoUgorjiCBORAdapter) evalOne(req Request) (resp Response) {
 	return Response{
 		ID:        req.ID,
 		Status:    StatusAccept,
-		ParsedAlg: summarizeCBORMap(decoded),
+		ParsedAlg: summarizeCBORMap(unwrapUgorjiTags(decoded)),
 	}
+}
+
+// unwrapUgorjiTags unwraps unregistered CBOR tag wrappers (*codec.RawExt / codec.RawExt)
+// returned by ugorji/go/codec so tagged CBOR maps are summarized consistently with
+// fxamacker/cbor and Node.js decoders.
+func unwrapUgorjiTags(v any) any {
+	for i := 0; i < 64; i++ {
+		switch x := v.(type) {
+		case *codec.RawExt:
+			if x == nil {
+				return nil
+			}
+			if x.Value != nil {
+				v = x.Value
+				continue
+			}
+			if len(x.Data) > 0 {
+				var h codec.CborHandle
+				var inner any
+				if err := codec.NewDecoderBytes(x.Data, &h).Decode(&inner); err == nil {
+					v = inner
+					continue
+				}
+			}
+			return v
+		case codec.RawExt:
+			if x.Value != nil {
+				v = x.Value
+				continue
+			}
+			if len(x.Data) > 0 {
+				var h codec.CborHandle
+				var inner any
+				if err := codec.NewDecoderBytes(x.Data, &h).Decode(&inner); err == nil {
+					v = inner
+					continue
+				}
+			}
+			return v
+		default:
+			return v
+		}
+	}
+	return v
 }

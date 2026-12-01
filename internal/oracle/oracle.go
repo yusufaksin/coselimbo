@@ -28,8 +28,8 @@ type AdapterMeta struct {
 	SupportedKind string `json:"supported_kind"`
 }
 
-// CaseResult stores all adapter responses, differential verdict, and spec
-// violation findings for a single test case.
+// CaseResult stores all adapter responses, differential verdict, spec
+// violation, and crash/panic findings for a single test case.
 type CaseResult struct {
 	ID                string                      `json:"id"`
 	Kind              string                      `json:"kind"`
@@ -40,6 +40,8 @@ type CaseResult struct {
 	Description       string                      `json:"description"`
 	InputHex          string                      `json:"input_hex"`
 	Verdict           string                      `json:"verdict"` // AGREE | DIVERGENCE
+	CrashDetected     bool                        `json:"crash_detected"`
+	CrashAdapters     []string                    `json:"crash_adapters,omitempty"`
 	SpecViolation     bool                        `json:"spec_violation"`
 	SpecViolators     []string                    `json:"spec_violators,omitempty"`
 	SpecViolationNote string                      `json:"spec_violation_note,omitempty"`
@@ -63,19 +65,22 @@ type AdapterSummary struct {
 
 // Summary aggregates overall differential run statistics.
 type Summary struct {
-	TotalCases           int                       `json:"total_cases"`
-	COSESign1Cases       int                       `json:"cose_sign1_cases"`
-	CBORCases            int                       `json:"cbor_cases"`
-	WebAuthnCases        int                       `json:"webauthn_cases"`
-	TotalDivergences     int                       `json:"total_divergences"`
-	COSESign1Divergent   int                       `json:"cose_sign1_divergences"`
-	CBORDivergent        int                       `json:"cbor_divergences"`
-	WebAuthnDivergent    int                       `json:"webauthn_divergences"`
-	StatusDivergences    int                       `json:"status_divergences"`
-	FieldDivergences     int                       `json:"field_divergences"`
-	SpecViolations       int                       `json:"spec_violations"`
-	SilentSpecViolations int                       `json:"silent_spec_violations"`
-	PerAdapter           map[string]AdapterSummary `json:"per_adapter"`
+	TotalCases                 int                       `json:"total_cases"`
+	COSESign1Cases             int                       `json:"cose_sign1_cases"`
+	CBORCases                  int                       `json:"cbor_cases"`
+	WebAuthnCases              int                       `json:"webauthn_cases"`
+	WebAuthnAssertionCases     int                       `json:"webauthn_assertion_cases"`
+	TotalDivergences           int                       `json:"total_divergences"`
+	COSESign1Divergent         int                       `json:"cose_sign1_divergences"`
+	CBORDivergent              int                       `json:"cbor_divergences"`
+	WebAuthnDivergent          int                       `json:"webauthn_divergences"`
+	WebAuthnAssertionDivergent int                       `json:"webauthn_assertion_divergences"`
+	StatusDivergences          int                       `json:"status_divergences"`
+	FieldDivergences           int                       `json:"field_divergences"`
+	CrashCases                 int                       `json:"crash_cases"`
+	SpecViolations             int                       `json:"spec_violations"`
+	SilentSpecViolations       int                       `json:"silent_spec_violations"`
+	PerAdapter                 map[string]AdapterSummary `json:"per_adapter"`
 }
 
 // Report is the complete output of a differential oracle run.
@@ -106,11 +111,12 @@ func Run(ctx context.Context, cases []cose.TestCase, adapters []harness.Adapter)
 				continue
 			}
 			reqs = append(reqs, harness.Request{
-				ID:            tc.ID,
-				Kind:          tc.Kind,
-				InputHex:      hex.EncodeToString(tc.Input),
-				KeyJWK:        tc.KeyJWK,
-				WebAuthnInput: tc.WebAuthn,
+				ID:                     tc.ID,
+				Kind:                   tc.Kind,
+				InputHex:               hex.EncodeToString(tc.Input),
+				KeyJWK:                 tc.KeyJWK,
+				WebAuthnInput:          tc.WebAuthn,
+				WebAuthnAssertionInput: tc.WebAuthnAssertion,
 			})
 		}
 
@@ -145,6 +151,8 @@ func Run(ctx context.Context, cases []cose.TestCase, adapters []harness.Adapter)
 			summary.CBORCases++
 		case cose.KindWebAuthnAttestation:
 			summary.WebAuthnCases++
+		case cose.KindWebAuthnAssertion:
+			summary.WebAuthnAssertionCases++
 		}
 
 		results := make(map[string]harness.Response)
@@ -187,6 +195,18 @@ func Run(ctx context.Context, cases []cose.TestCase, adapters []harness.Adapter)
 		verdict, divKinds, divReasons := EvaluateResults(results)
 		specViol, violators, violNote := EvaluateSpecViolation(tc.Expected, results)
 
+		var crashAdapters []string
+		for name, r := range results {
+			if r.Status == harness.StatusError {
+				crashAdapters = append(crashAdapters, name)
+			}
+		}
+		sort.Strings(crashAdapters)
+		crashDetected := len(crashAdapters) > 0
+		if crashDetected {
+			summary.CrashCases++
+		}
+
 		if verdict == VerdictDivergence {
 			summary.TotalDivergences++
 			switch tc.Kind {
@@ -196,6 +216,8 @@ func Run(ctx context.Context, cases []cose.TestCase, adapters []harness.Adapter)
 				summary.CBORDivergent++
 			case cose.KindWebAuthnAttestation:
 				summary.WebAuthnDivergent++
+			case cose.KindWebAuthnAssertion:
+				summary.WebAuthnAssertionDivergent++
 			}
 			hasStatus := false
 			hasField := false
@@ -231,6 +253,8 @@ func Run(ctx context.Context, cases []cose.TestCase, adapters []harness.Adapter)
 			Description:       tc.Description,
 			InputHex:          hex.EncodeToString(tc.Input),
 			Verdict:           verdict,
+			CrashDetected:     crashDetected,
+			CrashAdapters:     crashAdapters,
 			SpecViolation:     specViol,
 			SpecViolators:     violators,
 			SpecViolationNote: violNote,

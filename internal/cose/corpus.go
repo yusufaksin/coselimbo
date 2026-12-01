@@ -14,16 +14,17 @@ const (
 
 // TestCase represents a single self-contained differential test vector.
 type TestCase struct {
-	ID          string         `json:"id"`
-	Kind        string         `json:"kind"`
-	Category    string         `json:"category"`
-	Title       string         `json:"title"`
-	RFCRef      string         `json:"rfc_ref"`
-	Expected    string         `json:"expected"` // ACCEPT, REJECT, or SPEC_AMBIGUOUS
-	Description string         `json:"description"`
-	Input       []byte         `json:"-"`
-	KeyJWK      *KeyJWK        `json:"key_jwk,omitempty"`
-	WebAuthn    *WebAuthnInput `json:"webauthn_input,omitempty"`
+	ID                string                  `json:"id"`
+	Kind              string                  `json:"kind"`
+	Category          string                  `json:"category"`
+	Title             string                  `json:"title"`
+	RFCRef            string                  `json:"rfc_ref"`
+	Expected          string                  `json:"expected"` // ACCEPT, REJECT, or SPEC_AMBIGUOUS
+	Description       string                  `json:"description"`
+	Input             []byte                  `json:"-"`
+	KeyJWK            *KeyJWK                 `json:"key_jwk,omitempty"`
+	WebAuthn          *WebAuthnInput          `json:"webauthn_input,omitempty"`
+	WebAuthnAssertion *WebAuthnAssertionInput `json:"webauthn_assertion_input,omitempty"`
 }
 
 func tagPtr(v uint64) *uint64 { return &v }
@@ -451,8 +452,8 @@ func GenerateCorpus() ([]TestCase, error) {
 		Category:    "crit",
 		Title:       "Duplicate label inside crit array [1, 1]",
 		RFCRef:      "RFC 9052 §3.1",
-		Expected:    "REJECT",
-		Description: "crit array contains duplicate label 1; strict RFC 9052 §3.1 decoders reject duplicate critical labels.",
+		Expected:    "SPEC_AMBIGUOUS",
+		Description: "crit array contains duplicate label 1; RFC 9052 §3.1 does not explicitly mandate rejection of duplicate crit labels, though strict profiles forbid them.",
 		Input:       BuildSign1(tagPtr(TagSign1), cbor.Bytes(protCritDup), emptyMap, payload, sig),
 		KeyJWK:      &esJWK,
 	})
@@ -847,6 +848,22 @@ func GenerateCorpus() ([]TestCase, error) {
 			cbor.MapEntry{Key: cbor.Text("-1"), Val: cbor.Int(1)},
 			cbor.MapEntry{Key: cbor.Int(-2), Val: cbor.Bytes(xBytes)},
 			cbor.MapEntry{Key: cbor.Int(-3), Val: cbor.Bytes(yBytes)},
+		),
+	})
+
+	// 43. 17B ugorji/go/codec stale tail-byte corruption PoC (a30127035f426161426262ff039f0102ff)
+	add(TestCase{
+		ID:          "cbor-ugorji-dup-indef-bstr-to-array",
+		Kind:        KindCBOR,
+		Category:    "cbor-wire",
+		Title:       "Duplicate key 3: indef bstr \"aabb\" overwritten by indef array [1,2] (17B PoC)",
+		RFCRef:      "RFC 8949 §5.6, §3.2",
+		Expected:    "REJECT",
+		Description: "17-byte PoC repeating map key 3 with indefinite bstr 'aabb' then indefinite array [1,2]; triggers stale tail-byte corruption (h'01026262') in ugorji/go/codec v1.3.2.",
+		Input: cbor.RawMap(
+			cbor.MapEntry{Key: cbor.Int(1), Val: cbor.Int(-8)},
+			cbor.MapEntry{Key: cbor.Int(3), Val: cbor.IndefBytes([]byte("aa"), []byte("bb"))},
+			cbor.MapEntry{Key: cbor.Int(3), Val: cbor.IndefArray(cbor.Int(1), cbor.Int(2))},
 		),
 	})
 

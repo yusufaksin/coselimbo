@@ -106,3 +106,32 @@ func TestOffCurvePointIsActuallyOffCurve(t *testing.T) {
 		t.Fatalf("expected perturbed (x, y^1) to be off-curve")
 	}
 }
+
+func TestGenerateAssertionCorpusCompleteness(t *testing.T) {
+	cases, err := GenerateAssertionCorpus()
+	if err != nil {
+		t.Fatalf("GenerateAssertionCorpus: %v", err)
+	}
+	if len(cases) < 20 {
+		t.Fatalf("expected at least 20 assertion cases, got %d", len(cases))
+	}
+	seen := make(map[string]bool, len(cases))
+	for _, tc := range cases {
+		if seen[tc.ID] {
+			t.Fatalf("duplicate assertion case ID %q", tc.ID)
+		}
+		seen[tc.ID] = true
+		if tc.Kind != cose.KindWebAuthnAssertion {
+			t.Fatalf("case %q kind=%q, want %q", tc.ID, tc.Kind, cose.KindWebAuthnAssertion)
+		}
+		if tc.WebAuthnAssertion == nil {
+			t.Fatalf("case %q missing WebAuthnAssertionInput", tc.ID)
+		}
+		if tc.WebAuthnAssertion.PrevSignCount != DefaultPrevSignCount {
+			t.Fatalf("case %q PrevSignCount=%d, want %d", tc.ID, tc.WebAuthnAssertion.PrevSignCount, DefaultPrevSignCount)
+		}
+		if tc.WebAuthnAssertion.PublicKeyPEM == "" || tc.WebAuthnAssertion.PublicKeyCOSEB64 == "" {
+			t.Fatalf("case %q missing public key material", tc.ID)
+		}
+	}
+}
