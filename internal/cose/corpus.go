@@ -3,7 +3,7 @@ package cose
 import (
 	"fmt"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
 )
 
 // Kind identifies whether a test vector targets CBOR decoders or COSE_Sign1 verifiers.

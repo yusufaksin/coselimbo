@@ -8,7 +8,7 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 )
 
 func TestGenerateCorpusCompletenessAndStructure(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
 )
 
 func TestDefaultTestKeysDeterministicAndValid(t *testing.T) {

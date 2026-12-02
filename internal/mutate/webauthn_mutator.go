@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
-	"github.com/DelaxSS/coselimbo/internal/cose"
-	"github.com/DelaxSS/coselimbo/internal/webauthn"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/webauthn"
 )
 
 type waECDSASig struct {

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
-	"github.com/DelaxSS/coselimbo/internal/cose"
-	"github.com/DelaxSS/coselimbo/internal/harness"
-	"github.com/DelaxSS/coselimbo/internal/oracle"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/harness"
+	"github.com/yusufaksin/coselimbo/internal/oracle"
 )
 
 // HasCrash returns true and the sorted crashing adapter names when any adapter

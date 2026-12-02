@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
-	"github.com/DelaxSS/coselimbo/internal/harness"
-	"github.com/DelaxSS/coselimbo/internal/mutate"
-	"github.com/DelaxSS/coselimbo/internal/oracle"
-	"github.com/DelaxSS/coselimbo/internal/report"
-	"github.com/DelaxSS/coselimbo/internal/webauthn"
+	"github.com/yusufaksin/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/harness"
+	"github.com/yusufaksin/coselimbo/internal/mutate"
+	"github.com/yusufaksin/coselimbo/internal/oracle"
+	"github.com/yusufaksin/coselimbo/internal/report"
+	"github.com/yusufaksin/coselimbo/internal/webauthn"
 )
 
 func main() {

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
-	"github.com/DelaxSS/coselimbo/internal/harness"
+	"github.com/yusufaksin/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/harness"
 )
 
 type stubAdapter struct {

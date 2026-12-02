@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 	"github.com/ugorji/go/codec"
 )
 

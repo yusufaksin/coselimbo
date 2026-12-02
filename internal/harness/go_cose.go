@@ -12,7 +12,7 @@ import (
 	"math/big"
 	"strconv"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 	gocose "github.com/veraison/go-cose"
 )
 

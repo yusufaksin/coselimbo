@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 	fx "github.com/fxamacker/cbor/v2"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/protocol/webauthncose"

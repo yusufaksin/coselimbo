@@ -17,7 +17,7 @@ import (
 	"io"
 	"math/big"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
 )
 
 // COSE algorithm identifiers (RFC 9053 / IANA COSE Algorithms).

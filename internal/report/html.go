@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/DelaxSS/coselimbo/internal/oracle"
+	"github.com/yusufaksin/coselimbo/internal/oracle"
 )
 
 // WriteHTMLScorecard generates a self-contained static HTML scorecard.
@@ -739,7 +739,7 @@ const scorecardHTMLTemplate = `<!DOCTYPE html>
     <div class="stat-pills" id="stat-pills"></div>
     <div class="top-actions">
       <button type="button" class="btn-ghost" id="theme-toggle" aria-label="Toggle light or dark theme">Light Mode</button>
-      <a class="btn-ghost" href="https://github.com/DelaxSS/coselimbo" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a class="btn-ghost" href="https://github.com/yusufaksin/coselimbo" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </div>
 </header>

@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 )
 
 // DefaultAdapters constructs all 16 production library adapters across CBOR,

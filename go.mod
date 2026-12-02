@@ -1,4 +1,4 @@
-module github.com/DelaxSS/coselimbo
+module github.com/yusufaksin/coselimbo
 
 go 1.26.0
 

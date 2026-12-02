@@ -12,8 +12,8 @@ import (
 	"math/big"
 	"time"
 
-	"github.com/DelaxSS/coselimbo/internal/cbor"
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cbor"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 )
 
 // deriveSyntheticAttestationKey derives a deterministic P-256 key pair distinct

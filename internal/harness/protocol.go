@@ -10,7 +10,7 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 )
 
 const (

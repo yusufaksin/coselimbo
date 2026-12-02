@@ -11,7 +11,7 @@ import (
 	"math/big"
 	"strconv"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/cose"
 	ldcose "github.com/ldclabs/cose/cose"
 	ldkey "github.com/ldclabs/cose/key"
 	ldecdsa "github.com/ldclabs/cose/key/ecdsa"

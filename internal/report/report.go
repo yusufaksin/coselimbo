@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/DelaxSS/coselimbo/internal/cose"
-	"github.com/DelaxSS/coselimbo/internal/harness"
-	"github.com/DelaxSS/coselimbo/internal/oracle"
+	"github.com/yusufaksin/coselimbo/internal/cose"
+	"github.com/yusufaksin/coselimbo/internal/harness"
+	"github.com/yusufaksin/coselimbo/internal/oracle"
 )
 
 // WriteMatrixJSON writes the full differential matrix as indented JSON.
