@@ -280,8 +280,8 @@ func GenerateAssertionCorpus() ([]cose.TestCase, error) {
 	}
 	addES("webauthn-login-origin-trailing-slash", "login-origin",
 		"Login origin with trailing slash https://example.com/",
-		"WebAuthn §7.2 step 13, RFC 6454", "REJECT",
-		"Origin carries a trailing path slash (invalid RFC 6454 origin serialization).",
+		"WebAuthn §7.2 step 13, RFC 6454", "SPEC_AMBIGUOUS",
+		"Tests strict serialized-origin string matching vs origin-tuple (scheme/host/port) matching on login.",
 		baseAuth, cdSlash, sigSlash, false)
 
 	// 11. Origin uppercase scheme

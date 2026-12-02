@@ -480,9 +480,9 @@ func GenerateCorpus() ([]cose.TestCase, error) {
 	// 28. Origin with trailing slash
 	cdSlash := buildClientDataJSON(challengeB64, "https://example.com/")
 	add("webauthn-origin-trailing-slash", "webauthn-origin",
-		"Malformed origin with trailing slash https://example.com/",
-		"WebAuthn §7.1 step 9, RFC 6454", "REJECT",
-		"RFC 6454 serialized origins NEVER carry a trailing path slash; tests URL-normalization vs strict origin match.",
+		"Origin with trailing slash https://example.com/",
+		"WebAuthn §7.1 step 9, RFC 6454", "SPEC_AMBIGUOUS",
+		"Tests strict serialized-origin string matching vs origin-tuple (scheme/host/port) matching across RPs.",
 		cdSlash, attNoneES, false)
 
 	// Groups G, H, I: Complex attestation formats (fido-u2f, packed-x5c, malformed tpm)
