@@ -117,7 +117,7 @@ func TestWriteHTMLScorecardSelfContainedAndEscaped(t *testing.T) {
 		"drawer-backdrop",
 		"copyHexText",
 		"execCommand",
-		"TagsMd: TagsForbidden",
+		"Sign1Message.UnmarshalCBOR",
 		"Copy Hex",
 		"CRASH",
 		"SPEC_VIOLATION",

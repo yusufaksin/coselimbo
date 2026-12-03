@@ -823,7 +823,7 @@ const HIGHLIGHTS = [
     badge: 'SPEC VIOLATION',
     badgeCls: 'b-div',
     title: 'Tag 98 / Tag 999 Confusion',
-    desc: 'key/cbor.go omits TagsMd: TagsForbidden on fxamacker/cbor DecOptions (TagsAllowed default), so key.UnmarshalCBOR silently unwraps Tag 98 and Tag 999 as COSE_Sign1.',
+    desc: 'Sign1Message.UnmarshalCBOR strips Tag 61/18 without rejecting other leading CBOR tags, so fxamacker/cbor silently skips Tag 98 (COSE_Sign) and Tag 999.',
     code: 'cose-wrong-tag-98 / cose-wrong-tag-999'
   }
 ];
